@@ -1,35 +1,35 @@
 package com.vaulthealth.exporter.export
 
 import android.net.Uri
-import com.vaulthealth.core.checksum.ContentHash
 import com.vaulthealth.core.checksum.Sha256
-import com.vaulthealth.core.dedup.Dedup
+import com.vaulthealth.core.daterange.DateRange
 import com.vaulthealth.core.model.HealthRecord
 import com.vaulthealth.core.model.NdjsonSchema
 import com.vaulthealth.core.model.RecordType
-import com.vaulthealth.core.model.VheJson
 import com.vaulthealth.core.model.RouteState
 import com.vaulthealth.core.naming.FileNames
 import com.vaulthealth.core.naming.VaultPaths
 import com.vaulthealth.core.ndjson.AppInfo
+import com.vaulthealth.core.ndjson.Checksum
 import com.vaulthealth.core.ndjson.ExportHeader
 import com.vaulthealth.core.ndjson.ExportKind
+import com.vaulthealth.core.ndjson.ExportManifest
+import com.vaulthealth.core.ndjson.ManifestBuilder
 import com.vaulthealth.core.ndjson.NdjsonCodec
-import com.vaulthealth.core.ndjson.RequestedRange
 import com.vaulthealth.core.summary.SummaryAggregator
 import com.vaulthealth.core.token.TokenErrorKind
 import com.vaulthealth.exporter.BuildConfig
 import com.vaulthealth.exporter.domain.ExportRunResult
 import com.vaulthealth.exporter.domain.PendingRouteConsent
 import com.vaulthealth.exporter.domain.WriteOutcome
-import com.vaulthealth.exporter.hc.HealthPermissions
 import com.vaulthealth.exporter.hc.HealthConnectGateway
+import com.vaulthealth.exporter.hc.HealthPermissions
 import com.vaulthealth.exporter.hc.RecordMapper
 import com.vaulthealth.exporter.storage.VaultPrefs
 import com.vaulthealth.exporter.storage.VaultWriter
 import com.vaulthealth.exporter.storage.db.ExportHistoryDao
 import com.vaulthealth.exporter.storage.db.ExportRecordEntity
-import com.vaulthealth.core.daterange.DateRange
+import kotlinx.serialization.json.JsonPrimitive
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -37,6 +37,10 @@ import java.time.ZoneId
 /**
  * One-time historical snapshot: reads a date range, writes a single immutable NDJSON file,
  * a sibling `.sha256`, then seeds the change token so incremental deltas can follow.
+ *
+ * Records are streamed straight to disk and hashed as they go, so an "All time" export never
+ * has to hold the whole history in memory. Duplicate records are dropped with a 64-bit
+ * fingerprint set rather than keeping the records themselves.
  */
 class SnapshotEngine(
     private val gateway: HealthConnectGateway,
@@ -53,17 +57,38 @@ class SnapshotEngine(
         onProgress: (String) -> Unit,
     ): ExportRunResult {
         val exportedAt = Instant.now()
+        val startDay = range.startLocalDate(zone)
+        val endDay = range.endLocalDate(zone)
+
+        // Cheap, stable identity for a closed range. Re-running is a no-op only while the
+        // previously written file is still present, so deleting a snapshot from the vault lets
+        // it be regenerated.
+        val contentId = "snap-${startDay}_$endDay"
+        val previous = history.findByContent("snapshot", contentId)
+        if (previous != null && writer.exists(treeUri, VaultPaths.SNAPSHOTS, previous.fileName)) {
+            return ExportRunResult(
+                kind = "snapshot",
+                outcomes = listOf(WriteOutcome.Skipped("(duplicate)", "range already exported")),
+                recordTotal = 0,
+                message = "That range was already exported; nothing written",
+            )
+        }
+
         onProgress("Requesting a change token…")
         // Taken BEFORE reading so no changes can slip between snapshot and first delta.
         val tokenBefore = gateway.newChangesToken(HealthPermissions.recordTypes)
 
-        onProgress("Reading Health Connect records…")
-        val native = HealthPermissions.recordTypes.flatMap { klass ->
-            gateway.readAllOrEmpty(klass, range.start, range.end)
-        }
-        val mapped = native.mapNotNull { RecordMapper.map(it, allowRoutes) }
-        val deduped = Dedup.dedupe(mapped)
-        onProgress("${deduped.records.size} records (${deduped.duplicatesRemoved} duplicates removed)")
+        val baseName = FileNames.snapshot(startDay, endDay)
+        val fileName = uniqueName(treeUri, VaultPaths.SNAPSHOTS, baseName)
+        onProgress("Writing $fileName…")
+
+        val stream = writer.openImmutable(treeUri, VaultPaths.SNAPSHOTS, fileName)
+            ?: return ExportRunResult(
+                kind = "snapshot",
+                outcomes = listOf(WriteOutcome.Failed("could not open $fileName")),
+                recordTotal = 0,
+                message = "Snapshot failed: could not create $fileName",
+            )
 
         val header = ExportHeader(
             schema = NdjsonSchema.NAME,
@@ -74,96 +99,116 @@ class SnapshotEngine(
             changeTokenBefore = tokenBefore,
             app = AppInfo(version = BuildConfig.VERSION_NAME),
         )
-        val built = NdjsonCodec.buildSnapshot(header, deduped.records)
+        stream.append(NdjsonCodec.encodeHeader(header)).append("\n")
 
-        // Refuse to write the same data twice, whatever the filename would have been.
-        val contentId = ContentHash.ofRecords(deduped.records)
-        if (history.countByContent("snapshot", contentId) > 0) {
-            return ExportRunResult(
-                kind = "snapshot",
-                outcomes = listOf(WriteOutcome.Skipped("(duplicate)", "identical snapshot already exported")),
-                recordTotal = deduped.records.size,
-                message = "Identical data was already exported; nothing written",
-            )
+        val seen = HashSet<Long>(1 shl 20)
+        val recordCounts = sortedMapOf<String, Int>()
+        val issueCounts = sortedMapOf<String, Int>()
+        val days = sortedSetOf<LocalDate>()
+        val pendingRoutes = mutableListOf<PendingRouteConsent>()
+        var total = 0
+        var duplicates = 0
+
+        HealthPermissions.recordTypes.forEach { klass ->
+            val native = gateway.readAllOrEmpty(klass, range.start, range.end)
+            for (record in native) {
+                val mapped = RecordMapper.map(record, allowRoutes) ?: continue
+                if (!seen.add(fingerprint(mapped.canonicalKey))) {
+                    duplicates++
+                    continue
+                }
+                total++
+                recordCounts[mapped.type.wireName] = (recordCounts[mapped.type.wireName] ?: 0) + 1
+                ManifestBuilder.issueKeysFor(mapped).forEach { key ->
+                    issueCounts[key] = (issueCounts[key] ?: 0) + 1
+                }
+                dayOf(mapped, zone)?.let(days::add)
+                if (mapped.type == RecordType.EXERCISE &&
+                    mapped.route?.state == RouteState.CONSENT_REQUIRED
+                ) {
+                    pendingRoutes += PendingRouteConsent(mapped.id, mapped.titleOrId(), mapped.startTime)
+                }
+                stream.append(NdjsonCodec.encodeRecord(mapped)).append("\n")
+            }
+            onProgress("$total records…")
         }
 
-        val baseName = FileNames.snapshot(range.startLocalDate(zone), range.endLocalDate(zone))
-        val fileName = uniqueName(treeUri, VaultPaths.SNAPSHOTS, baseName)
-        onProgress("Writing $fileName…")
-        val outcomes = mutableListOf<WriteOutcome>()
-        val fileOutcome = writer.writeImmutable(treeUri, VaultPaths.SNAPSHOTS, fileName, built.fileText)
-        outcomes += fileOutcome
-
-        var summariesWritten = 0
-        if (fileOutcome is WriteOutcome.Written) {
-            outcomes += writer.writeChecksum(treeUri, VaultPaths.SNAPSHOTS, fileName, built.fileSha256)
-            prefs.setChangeToken(tokenBefore)
-            prefs.setTokenError(TokenErrorKind.NONE)
-            prefs.recordSnapshot(exportedAt.toString(), fileName)
-            prefs.setLastMessage("Snapshot $fileName written (${deduped.records.size} records)")
-
-            val pending = deduped.records
-                .filter { it.type == com.vaulthealth.core.model.RecordType.EXERCISE }
-                .filter { it.route?.state == RouteState.CONSENT_REQUIRED }
-                .map { PendingRouteConsent(it.id, it.titleOrId(), it.startTime) }
-            prefs.setPendingRoutes(pending)
-
-            onProgress("Writing daily summaries…")
-            val dayOutcomes = summaries.writeFromRecords(
-                treeUri = treeUri,
-                records = deduped.records,
-                days = summaryDays(deduped.records, zone),
-                zone = zone,
-                generatedAt = exportedAt,
-            )
-            outcomes += dayOutcomes
-            summariesWritten = dayOutcomes.count { it is WriteOutcome.Written }
-
-            history.insert(
-                ExportRecordEntity(
-                    fileName = fileName,
-                    kind = "snapshot",
-                    dirPath = VaultPaths.SNAPSHOTS,
-                    recordCount = deduped.records.size,
-                    upserts = 0,
-                    deletions = 0,
-                    summaries = summariesWritten,
-                    sha256 = built.fileSha256,
-                    verified = fileOutcome.verified,
-                    createdAt = exportedAt.toString(),
-                    status = "written",
-                    contentId = contentId,
+        // The manifest is built from the hash of the payload that was actually persisted.
+        val fileOutcome = stream.finishWithManifest { payloadSha ->
+            NdjsonCodec.encodeManifest(
+                ExportManifest(
+                    recordTotal = total,
+                    recordCounts = recordCounts,
+                    issueCounts = issueCounts,
+                    exportedAt = exportedAt.toString(),
+                    requestedRange = range.asRequestedRange(zone),
+                    changeTokenBefore = tokenBefore,
+                    checksum = Checksum(scope = NdjsonCodec.SCOPE_PAYLOAD, value = payloadSha),
                 ),
             )
-        } else {
+        }
+        val outcomes = mutableListOf(fileOutcome)
+        if (fileOutcome !is WriteOutcome.Written) {
             history.insert(
                 ExportRecordEntity(
                     fileName = fileName,
                     kind = "snapshot",
                     dirPath = VaultPaths.SNAPSHOTS,
-                    recordCount = deduped.records.size,
+                    recordCount = total,
                     upserts = 0,
                     deletions = 0,
                     summaries = 0,
-                    sha256 = built.fileSha256,
+                    sha256 = null,
                     verified = false,
                     createdAt = exportedAt.toString(),
                     status = fileOutcome::class.java.simpleName,
+                    contentId = contentId,
                 ),
             )
+            return ExportRunResult("snapshot", outcomes, total, messageFor(fileOutcome, fileName))
         }
 
+        outcomes += writer.writeChecksum(treeUri, VaultPaths.SNAPSHOTS, fileName, fileOutcome.sha256)
+        prefs.setChangeToken(tokenBefore)
+        prefs.setTokenError(TokenErrorKind.NONE)
+        prefs.recordSnapshot(exportedAt.toString(), fileName)
+        prefs.setLastMessage("Snapshot $fileName written ($total records)")
+        prefs.setPendingRoutes(pendingRoutes)
+
+        onProgress("Writing daily summaries…")
+        val summaryDays = days.toList().takeLast(MAX_SUMMARY_DAYS)
+        val summaryOutcomes = summaries.writeByFetch(treeUri, summaryDays, zone, exportedAt)
+        outcomes += summaryOutcomes
+
+        history.insert(
+            ExportRecordEntity(
+                fileName = fileName,
+                kind = "snapshot",
+                dirPath = VaultPaths.SNAPSHOTS,
+                recordCount = total,
+                upserts = 0,
+                deletions = 0,
+                summaries = summaryOutcomes.count { it is WriteOutcome.Written },
+                sha256 = fileOutcome.sha256,
+                verified = fileOutcome.verified,
+                createdAt = exportedAt.toString(),
+                status = "written",
+                contentId = contentId,
+            ),
+        )
+
+        val suffix = if (duplicates > 0) " ($duplicates duplicates skipped)" else ""
         return ExportRunResult(
             kind = "snapshot",
             outcomes = outcomes,
-            recordTotal = deduped.records.size,
-            message = messageFor(fileOutcome, fileName),
+            recordTotal = total,
+            message = "Wrote $fileName and $fileName.sha256$suffix",
         )
     }
 
     private fun messageFor(outcome: WriteOutcome, fileName: String): String = when (outcome) {
         is WriteOutcome.Written -> "Wrote $fileName and $fileName.sha256"
-        is WriteOutcome.AlreadyExists -> "$fileName already exists; re-run to create a disambiguated copy"
+        is WriteOutcome.AlreadyExists -> "$fileName already exists"
         is WriteOutcome.Skipped -> "Nothing to export: ${outcome.reason}"
         is WriteOutcome.Failed -> "Snapshot failed: ${outcome.reason}"
     }
@@ -180,32 +225,32 @@ class SnapshotEngine(
         return baseName
     }
 
-    /**
-     * Summary days are derived from the records that actually exist, not from the requested
-     * range. An "all time" snapshot therefore does not create a note for every day since 2000.
-     * Capped to the most recent [MAX_SUMMARY_DAYS] days with data.
-     */
-    private fun summaryDays(records: List<HealthRecord>, zone: ZoneId): List<LocalDate> {
-        val days = sortedSetOf<LocalDate>()
-        records.forEach { record ->
-            val anchor = if (record.type == RecordType.SLEEP && record.endTime != null) {
-                record.endTime
-            } else {
-                record.startTime
-            }
-            runCatching { Instant.parse(anchor).atZone(zone).toLocalDate() }
-                .getOrNull()
-                ?.let(days::add)
+    private fun dayOf(record: HealthRecord, zone: ZoneId): LocalDate? {
+        val anchor = if (record.type == RecordType.SLEEP && record.endTime != null) {
+            record.endTime
+        } else {
+            record.startTime
         }
-        return days.toList().takeLast(MAX_SUMMARY_DAYS)
+        return runCatching { Instant.parse(anchor).atZone(zone).toLocalDate() }.getOrNull()
+    }
+
+    /** 64-bit FNV-1a fingerprint of the dedupe key; collisions are negligible at this scale. */
+    private fun fingerprint(key: String): Long {
+        var hash = -0x340d631b7bdddcdbL
+        for (char in key) {
+            hash = hash xor char.code.toLong()
+            hash *= 0x100000001b3L
+        }
+        return hash
     }
 
     private companion object {
-        const val MAX_SUMMARY_DAYS = 400
+        /** Summaries are regenerable; cap them so an all-time export stays bounded. */
+        const val MAX_SUMMARY_DAYS = 90
     }
 }
 
 private fun HealthRecord.titleOrId(): String =
-    (values[SummaryAggregator.KEY_TITLE] as? kotlinx.serialization.json.JsonPrimitive)?.content
-        ?: (values[SummaryAggregator.KEY_EXERCISE_TYPE] as? kotlinx.serialization.json.JsonPrimitive)?.content
+    (values[SummaryAggregator.KEY_TITLE] as? JsonPrimitive)?.content
+        ?: (values[SummaryAggregator.KEY_EXERCISE_TYPE] as? JsonPrimitive)?.content
         ?: "Workout"

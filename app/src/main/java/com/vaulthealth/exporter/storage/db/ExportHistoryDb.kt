@@ -41,6 +41,9 @@ interface ExportHistoryDao {
 
     @Query("SELECT COUNT(*) FROM exports WHERE kind = :kind AND contentId = :contentId AND status = 'written'")
     suspend fun countByContent(kind: String, contentId: String): Int
+
+    @Query("SELECT * FROM exports WHERE kind = :kind AND contentId = :contentId AND status = 'written' ORDER BY id DESC LIMIT 1")
+    suspend fun findByContent(kind: String, contentId: String): ExportRecordEntity?
 }
 
 @Database(entities = [ExportRecordEntity::class], version = 2, exportSchema = false)

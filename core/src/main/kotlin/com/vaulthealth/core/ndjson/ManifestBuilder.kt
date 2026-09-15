@@ -29,23 +29,32 @@ object ManifestBuilder {
 
     fun issueCounts(records: List<HealthRecord>): Map<String, Int> {
         val issues = sortedMapOf<String, Int>()
-        fun bump(key: String) {
-            issues[key] = (issues[key] ?: 0) + 1
-        }
         for (record in records) {
-            if (isAllZero(record)) bump(ZERO_VALUE)
-            if (record.type in SAMPLE_TYPES && record.samples.isEmpty()) bump(EMPTY_SAMPLES)
-            if (record.type == RecordType.EXERCISE) {
-                when (record.route?.state) {
-                    null -> bump(ROUTE_MISSING)
-                    RouteState.CONSENT_REQUIRED -> bump(ROUTE_CONSENT_REQUIRED)
-                    RouteState.NO_DATA -> bump(ROUTE_NO_DATA)
-                    RouteState.UNAVAILABLE -> bump(ROUTE_UNAVAILABLE)
-                    RouteState.AVAILABLE -> Unit
-                }
+            for (key in issueKeysFor(record)) {
+                issues[key] = (issues[key] ?: 0) + 1
             }
         }
         return issues
+    }
+
+    /**
+     * Issue keys for a single record, so a streaming export can count issues without holding
+     * every record in memory.
+     */
+    fun issueKeysFor(record: HealthRecord): List<String> {
+        val keys = mutableListOf<String>()
+        if (isAllZero(record)) keys.add(ZERO_VALUE)
+        if (record.type in SAMPLE_TYPES && record.samples.isEmpty()) keys.add(EMPTY_SAMPLES)
+        if (record.type == RecordType.EXERCISE) {
+            when (record.route?.state) {
+                null -> keys.add(ROUTE_MISSING)
+                RouteState.CONSENT_REQUIRED -> keys.add(ROUTE_CONSENT_REQUIRED)
+                RouteState.NO_DATA -> keys.add(ROUTE_NO_DATA)
+                RouteState.UNAVAILABLE -> keys.add(ROUTE_UNAVAILABLE)
+                RouteState.AVAILABLE -> Unit
+            }
+        }
+        return keys
     }
 
     private fun isAllZero(record: HealthRecord): Boolean {

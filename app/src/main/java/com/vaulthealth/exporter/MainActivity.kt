@@ -130,6 +130,7 @@ class MainActivity : ComponentActivity() {
                         }
                         viewModel.setWatcher(seconds)
                     },
+                    onVerify = { viewModel.verifyExports() },
                     onRefresh = { viewModel.refreshPermissions() },
                 )
             }

@@ -94,7 +94,10 @@ class DeltaEngine(
                 // file but the token was not advanced). Skip the write, but still advance the
                 // token so we stop reprocessing them.
                 val contentId = ContentHash.ofDelta(upserts, outcome.deletedIds)
-                if (history.countByContent("delta", contentId) > 0) {
+                val previousDelta = history.findByContent("delta", contentId)
+                if (previousDelta != null &&
+                    writer.exists(treeUri, VaultPaths.DELTAS, previousDelta.fileName)
+                ) {
                     prefs.setChangeToken(outcome.nextToken)
                     prefs.setTokenError(TokenErrorKind.NONE)
                     return DeltaRun.NoChanges
@@ -171,9 +174,12 @@ class DeltaEngine(
      */
     suspend fun writeRoutePatch(treeUri: Uri, records: List<HealthRecord>): DeltaRun {
         if (records.isEmpty()) return DeltaRun.NoChanges
-        // Routes rarely change; never write the same route set twice.
+        // Routes rarely change; never write the same route set twice while the file still exists.
         val contentId = ContentHash.ofRecords(records)
-        if (history.countByContent("route", contentId) > 0) return DeltaRun.NoChanges
+        val previousRoute = history.findByContent("route", contentId)
+        if (previousRoute != null && writer.exists(treeUri, VaultPaths.DELTAS, previousRoute.fileName)) {
+            return DeltaRun.NoChanges
+        }
         val exportedAt = Instant.now()
         val header = ExportHeader(
             schema = NdjsonSchema.NAME,

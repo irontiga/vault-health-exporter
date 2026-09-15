@@ -200,6 +200,45 @@ class MainViewModel(
         }
     }
 
+    /** Cold re-read of the last snapshot and delta, compared to their `.sha256` siblings. */
+    fun verifyExports() {
+        viewModelScope.launch {
+            val uri = vaultUriOrReport() ?: return@launch
+            busy.value = true
+            try {
+                val prefs = container.prefs.snapshot()
+                val targets = listOf(
+                    VaultPaths.SNAPSHOTS to prefs.lastSnapshotFile,
+                    VaultPaths.DELTAS to prefs.lastDeltaFile,
+                ).filter { it.second != null }
+
+                if (targets.isEmpty()) {
+                    status.value = "Nothing to verify yet"
+                    return@launch
+                }
+
+                val results = withContext(Dispatchers.IO) {
+                    targets.map { (dir, file) ->
+                        val checksum = container.writer.readText(uri, dir, "$file.sha256")
+                        val expected = checksum?.trim()?.split(Regex("\\s+"))?.firstOrNull()
+                        container.writer.verify(uri, dir, file!!, expected)
+                    }
+                }
+                val ok = results.count { it.ok }
+                status.value = if (ok == results.size) {
+                    "Checksums verified: $ok/${results.size}"
+                } else {
+                    "Checksum mismatch: " + results.filterNot { it.ok }
+                        .joinToString(", ") { "${it.fileName} (${it.detail})" }
+                }
+            } catch (t: Throwable) {
+                status.value = "Verify failed: ${describeError(t)}"
+            } finally {
+                busy.value = false
+            }
+        }
+    }
+
     fun setCadence(cadence: ScheduleCadence) {        viewModelScope.launch {
             container.prefs.setCadence(cadence)
             WorkScheduler.apply(app, cadence)

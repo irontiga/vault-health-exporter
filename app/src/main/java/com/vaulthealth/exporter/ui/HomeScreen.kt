@@ -43,6 +43,7 @@ fun HomeScreen(
     onExportNow: () -> Unit,
     onSetCadence: (ScheduleCadence) -> Unit,
     onSetWatcher: (Int) -> Unit,
+    onVerify: () -> Unit,
     onRefresh: () -> Unit,
 ) {
     Column(
@@ -180,6 +181,7 @@ fun HomeScreen(
 
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(onClick = onRefresh) { Text("Refresh") }
+            OutlinedButton(onClick = onVerify) { Text("Verify") }
             if (state.status.isNotBlank()) {
                 Text(
                     state.status,

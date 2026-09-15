@@ -14,6 +14,9 @@ import com.vaulthealth.exporter.domain.WriteOutcome
  * Immutable exports are never overwritten: we write a temp sibling, read it back to verify,
  * then rename into place. Derived files (daily summaries) are overwritten in place.
  */
+private const val VERIFY_ATTEMPTS = 4
+private const val VERIFY_DELAY_MS = 750L
+
 class VaultWriter(private val context: Context) {
 
     private val resolver get() = context.contentResolver
@@ -87,7 +90,8 @@ class VaultWriter(private val context: Context) {
 
         return WriteOutcome.Written(
             fileName = fileName,
-            sha256 = Sha256.hex(readBack),
+            // Canonical hash of the bytes we wrote; the read-back above only confirmed storage.
+            sha256 = Sha256.hex(bytes),
             bytes = bytes.size,
             verified = true,
         )
@@ -121,10 +125,11 @@ class VaultWriter(private val context: Context) {
         }
         val readBack = readUri(target)
             ?: return WriteOutcome.Failed("Could not read back $fileName")
+        val bytes = content.toByteArray(Charsets.UTF_8)
         return WriteOutcome.Written(
             fileName = fileName,
-            sha256 = Sha256.hex(readBack),
-            bytes = readBack.toByteArray(Charsets.UTF_8).size,
+            sha256 = Sha256.hex(bytes),
+            bytes = bytes.size,
             verified = readBack == content,
         )
     }
@@ -132,6 +137,129 @@ class VaultWriter(private val context: Context) {
     fun readText(treeUri: Uri, dirPath: String, fileName: String): String? {
         val uri = findByPath(treeUri, dirPath, fileName) ?: return null
         return readUri(uri)
+    }
+
+    // ---- verification ----------------------------------------------------
+
+    data class VerifyOutcome(val fileName: String, val ok: Boolean, val detail: String)
+
+    /** Re-reads a written file and compares it to the expected checksum. */
+    fun verify(treeUri: Uri, dirPath: String, fileName: String, expectedSha256: String?): VerifyOutcome {
+        val uri = findByPath(treeUri, dirPath, fileName)
+            ?: return VerifyOutcome(fileName, false, "file not found")
+        val actual = readSha256(uri)
+            ?: return VerifyOutcome(fileName, false, "file not readable")
+        if (expectedSha256.isNullOrBlank()) {
+            return VerifyOutcome(fileName, false, "no checksum on record (actual $actual)")
+        }
+        return if (actual.equals(expectedSha256, ignoreCase = true)) {
+            VerifyOutcome(fileName, true, "sha256 $actual")
+        } else {
+            VerifyOutcome(fileName, false, "expected $expectedSha256 but read $actual")
+        }
+    }
+
+    private fun readSha256(uri: Uri): String? = runCatching {
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        resolver.openInputStream(uri)?.use { input ->
+            val buffer = ByteArray(1 shl 16)
+            while (true) {
+                val read = input.read(buffer)
+                if (read <= 0) break
+                md.update(buffer, 0, read)
+            }
+        } ?: return null
+        Sha256.hex(md.digest())
+    }.getOrNull()
+
+    // ---- streaming (large exports) ---------------------------------------
+
+    /**
+     * Streaming writer for large immutable exports. Records are written and hashed as they are
+     * produced, so an all-time export never has to hold every record in memory. Same guarantees
+     * as [writeImmutable]: temp file, read-back verification, rename, never overwrite.
+     */
+    fun openImmutable(treeUri: Uri, dirPath: String, fileName: String): StreamingExport? {
+        val dir = findOrCreateDir(treeUri, segments(dirPath)) ?: return null
+        val tempName = "$fileName.tmp"
+        child(dir, tempName)?.let { runCatching { DocumentsContract.deleteDocument(resolver, it) } }
+        val tempUri = createDocument(dir, tempName) ?: return null
+        return runCatching { StreamingExport(tempUri, fileName) }.getOrNull()
+    }
+
+    inner class StreamingExport internal constructor(
+        private val tempUri: Uri,
+        private val finalName: String,
+    ) {
+        // Canonical hashes of the bytes we generate. Read-after-write through SAF is not
+        // dependable on all providers (it can return a partial view), so the digest is the
+        // source of truth and the read-back is only used to confirm the provider stored it.
+        private val payloadDigest = java.security.MessageDigest.getInstance("SHA-256")
+        private val fileDigest = java.security.MessageDigest.getInstance("SHA-256")
+        private val output = resolver.openOutputStream(tempUri, "w")!!.buffered()
+        private var byteCount = 0
+
+        fun append(text: String): StreamingExport {
+            val bytes = text.toByteArray(Charsets.UTF_8)
+            payloadDigest.update(bytes)
+            fileDigest.update(bytes)
+            output.write(bytes)
+            byteCount += bytes.size
+            return this
+        }
+
+        fun finishWithManifest(buildManifest: (payloadSha256: String) -> String): WriteOutcome {
+            output.flush()
+            output.close()
+            val payloadSha = Sha256.hex(payloadDigest.digest())
+
+            val manifestBytes = (buildManifest(payloadSha) + "\n").toByteArray(Charsets.UTF_8)
+            runCatching {
+                resolver.openOutputStream(tempUri, "wa")?.use { stream ->
+                    stream.write(manifestBytes)
+                    stream.flush()
+                } ?: error("append not supported")
+            }.onFailure { return WriteOutcome.Failed("Could not append manifest: ${it.message}") }
+            fileDigest.update(manifestBytes)
+            val fileSha = Sha256.hex(fileDigest.digest())
+            byteCount += manifestBytes.size
+
+            val renamed = runCatching { DocumentsContract.renameDocument(resolver, tempUri, finalName) }
+                .getOrNull()
+                ?: return WriteOutcome.Failed("Could not finalise $finalName")
+            val actualName = displayName(renamed)
+            if (actualName != null && actualName != finalName) {
+                return WriteOutcome.Failed("Provider renamed $finalName to $actualName")
+            }
+            return WriteOutcome.Written(
+                fileName = finalName,
+                sha256 = fileSha,
+                bytes = byteCount,
+                verified = confirmStored(renamed, fileSha),
+            )
+        }
+
+        /** Providers may lag behind a write; retry the confirmation a few times. */
+        private fun confirmStored(uri: Uri, expected: String): Boolean {
+            repeat(VERIFY_ATTEMPTS) { attempt ->
+                if (hashOf(uri) == expected) return true
+                if (attempt < VERIFY_ATTEMPTS - 1) Thread.sleep(VERIFY_DELAY_MS)
+            }
+            return false
+        }
+
+        private fun hashOf(uri: Uri): String? = runCatching {
+            val md = java.security.MessageDigest.getInstance("SHA-256")
+            resolver.openInputStream(uri)?.use { input ->
+                val buffer = ByteArray(1 shl 16)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    md.update(buffer, 0, read)
+                }
+            } ?: return null
+            Sha256.hex(md.digest())
+        }.getOrNull()
     }
 
     // ---- internals -------------------------------------------------------
