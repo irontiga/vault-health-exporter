@@ -45,6 +45,11 @@ data class UiState(
     val vaultWritable: Boolean = false,
     val cadence: ScheduleCadence = ScheduleCadence.NONE,
     val watcherSeconds: Int = 0,
+    val summariesEnabled: Boolean = true,
+    val routesEnabled: Boolean = true,
+    val selectedTypes: Set<String> = emptySet(),
+    val allTypes: List<String> = emptyList(),
+    val enabledTypeCount: Int = 0,
     val grantedCount: Int = 0,
     val totalCount: Int = 0,
     val missingTypes: List<String> = emptyList(),
@@ -85,6 +90,7 @@ class MainViewModel(
 
     private val status = MutableStateFlow("")
     private val busy = MutableStateFlow(false)
+    private val exporting = java.util.concurrent.atomic.AtomicBoolean(false)
     private val availability = MutableStateFlow(SdkAvailability.NOT_SUPPORTED)
     private val granted = MutableStateFlow<Set<String>>(emptySet())
     private val activityRecognition = MutableStateFlow(false)
@@ -239,6 +245,54 @@ class MainViewModel(
         }
     }
 
+    fun setSummaries(enabled: Boolean) {
+        viewModelScope.launch {
+            container.prefs.setSummariesEnabled(enabled)
+            status.value = if (enabled) "Summaries on" else "Summaries off"
+        }
+    }
+
+    fun setRoutes(enabled: Boolean) {
+        viewModelScope.launch {
+            container.prefs.setRoutesEnabled(enabled)
+            status.value = if (enabled) "GPS routes on" else "GPS routes off"
+        }
+    }
+
+    /** Toggles one record type. Changing the set invalidates the change token. */
+    fun toggleType(wireName: String) {
+        viewModelScope.launch {
+            val all = allTypeNames()
+            val current = container.prefs.snapshot().selectedTypes.ifEmpty { all }
+            val next = if (wireName in current) current - wireName else current + wireName
+            applySelection(next, all)
+        }
+    }
+
+    fun setAllTypes() {
+        viewModelScope.launch { applySelection(allTypeNames(), allTypeNames()) }
+    }
+
+    fun setNoTypes() {
+        viewModelScope.launch { applySelection(emptySet(), allTypeNames()) }
+    }
+
+    private suspend fun applySelection(next: Set<String>, all: Set<String>) {
+        val normalized = if (next.size >= all.size) emptySet() else next
+        container.prefs.setSelectedTypes(normalized)
+        // A change token is scoped to the record types it was created for.
+        container.prefs.setChangeToken(null)
+        container.prefs.setTokenError(com.vaulthealth.core.token.TokenErrorKind.NONE)
+        status.value = if (normalized.isEmpty()) {
+            "Exporting all types. Run a snapshot to reseed the change token."
+        } else {
+            "Exporting ${normalized.size}/${all.size} types. Run a snapshot to reseed the change token."
+        }
+    }
+
+    private fun allTypeNames(): Set<String> =
+        HealthPermissions.recordKClasses.map { it.first.wireName }.toSet()
+
     fun setCadence(cadence: ScheduleCadence) {        viewModelScope.launch {
             container.prefs.setCadence(cadence)
             WorkScheduler.apply(app, cadence)
@@ -252,13 +306,17 @@ class MainViewModel(
 
     fun runSnapshot(startDay: LocalDate, endDay: LocalDate) {
         viewModelScope.launch {
-            if (endDay.isBefore(startDay)) {
-                status.value = "End date must not be before start date"
+            if (!exporting.compareAndSet(false, true)) {
+                status.value = "An export is already running"
                 return@launch
             }
-            val uri = vaultUriOrReport() ?: return@launch
-            busy.value = true
             try {
+                if (endDay.isBefore(startDay)) {
+                    status.value = "End date must not be before start date"
+                    return@launch
+                }
+                val uri = vaultUriOrReport() ?: return@launch
+                busy.value = true
                 val zone = ZoneId.systemDefault()
                 val range = DateRange.ofLocalDates(startDay, endDay, zone)
                 val result = withContext(Dispatchers.IO) {
@@ -274,6 +332,7 @@ class MainViewModel(
                 status.value = "Snapshot failed: ${describeError(t)}"
             } finally {
                 busy.value = false
+                exporting.set(false)
                 refreshPermissions()
             }
         }
@@ -281,7 +340,11 @@ class MainViewModel(
 
     fun exportNow() {
         viewModelScope.launch {
-            val uri = vaultUriOrReport() ?: return@launch
+            if (!exporting.compareAndSet(false, true)) {
+                status.value = "An export is already running"
+                return@launch
+            }
+            val uri = vaultUriOrReport() ?: run { exporting.set(false); return@launch }
             busy.value = true
             try {
                 val run = withContext(Dispatchers.IO) {
@@ -298,6 +361,7 @@ class MainViewModel(
             } catch (t: Throwable) {
                 status.value = "Export failed: ${describeError(t)}"
             } finally {
+                exporting.set(false)
                 busy.value = false
             }
         }
@@ -370,6 +434,7 @@ class MainViewModel(
         val missing = HealthPermissions.slots
             .filter { it.permission !in mine.granted }
             .map { it.recordType.wireName }
+        val allTypes = HealthPermissions.recordKClasses.map { it.first.wireName }
         return UiState(
             availability = mine.availability,
             vaultName = prefs.treeUri?.let { uri ->
@@ -378,6 +443,11 @@ class MainViewModel(
             vaultWritable = mine.flags.vaultWritable,
             cadence = prefs.cadence,
             watcherSeconds = prefs.watcherSeconds,
+            summariesEnabled = prefs.summariesEnabled,
+            routesEnabled = prefs.routesEnabled,
+            selectedTypes = prefs.selectedTypes,
+            allTypes = allTypes,
+            enabledTypeCount = if (prefs.selectedTypes.isEmpty()) allTypes.size else prefs.selectedTypes.size,
             grantedCount = granted,
             totalCount = HealthPermissions.slots.size,
             missingTypes = missing,

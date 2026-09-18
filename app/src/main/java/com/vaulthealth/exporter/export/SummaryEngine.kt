@@ -41,12 +41,16 @@ class SummaryEngine(
         days: List<LocalDate>,
         zone: ZoneId,
         generatedAt: Instant = Instant.now(),
-    ): List<WriteOutcome> = days.map { day ->
-        val range = DateRange.ofLocalDates(day, day, zone)
-        val records = HealthPermissions.recordTypes
-            .flatMap { gateway.readAllOrEmpty(it, range.start, range.end) }
-            .mapNotNull { RecordMapper.map(it, allowRoutes = false) }
-        writeDay(treeUri, day, zone, generatedAt, records)
+    ): List<WriteOutcome> {
+        if (days.isEmpty() || !prefs.snapshot().summariesEnabled) return emptyList()
+        val types = HealthPermissions.kClassesFor(prefs.snapshot().selectedTypes)
+        return days.map { day ->
+            val range = DateRange.ofLocalDates(day, day, zone)
+            val records = types
+                .flatMap { gateway.readAllOrEmpty(it, range.start, range.end) }
+                .mapNotNull { RecordMapper.map(it, allowRoutes = false) }
+            writeDay(treeUri, day, zone, generatedAt, records)
+        }
     }
 
     private fun writeDay(

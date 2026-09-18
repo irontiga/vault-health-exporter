@@ -130,6 +130,11 @@ class MainActivity : ComponentActivity() {
                         }
                         viewModel.setWatcher(seconds)
                     },
+                    onSetSummaries = { viewModel.setSummaries(it) },
+                    onSetRoutes = { viewModel.setRoutes(it) },
+                    onToggleType = { viewModel.toggleType(it) },
+                    onAllTypes = { viewModel.setAllTypes() },
+                    onNoTypes = { viewModel.setNoTypes() },
                     onVerify = { viewModel.verifyExports() },
                     onRefresh = { viewModel.refreshPermissions() },
                 )

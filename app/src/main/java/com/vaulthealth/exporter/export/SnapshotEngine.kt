@@ -75,8 +75,11 @@ class SnapshotEngine(
         }
 
         onProgress("Requesting a change token…")
+        val preferences = prefs.snapshot()
+        val types = HealthPermissions.kClassesFor(preferences.selectedTypes)
+        val includeRoutes = allowRoutes && preferences.routesEnabled
         // Taken BEFORE reading so no changes can slip between snapshot and first delta.
-        val tokenBefore = gateway.newChangesToken(HealthPermissions.recordTypes)
+        val tokenBefore = gateway.newChangesToken(types.toSet())
 
         val baseName = FileNames.snapshot(startDay, endDay)
         val fileName = uniqueName(treeUri, VaultPaths.SNAPSHOTS, baseName)
@@ -109,10 +112,10 @@ class SnapshotEngine(
         var total = 0
         var duplicates = 0
 
-        HealthPermissions.recordTypes.forEach { klass ->
+        types.forEach { klass ->
             val native = gateway.readAllOrEmpty(klass, range.start, range.end)
             for (record in native) {
-                val mapped = RecordMapper.map(record, allowRoutes) ?: continue
+                val mapped = RecordMapper.map(record, includeRoutes) ?: continue
                 if (!seen.add(fingerprint(mapped.canonicalKey))) {
                     duplicates++
                     continue
@@ -175,9 +178,13 @@ class SnapshotEngine(
         prefs.setLastMessage("Snapshot $fileName written ($total records)")
         prefs.setPendingRoutes(pendingRoutes)
 
-        onProgress("Writing daily summaries…")
-        val summaryDays = days.toList().takeLast(MAX_SUMMARY_DAYS)
-        val summaryOutcomes = summaries.writeByFetch(treeUri, summaryDays, zone, exportedAt)
+        val summaryOutcomes = if (preferences.summariesEnabled) {
+            onProgress("Writing daily summaries…")
+            val summaryDays = days.toList().takeLast(MAX_SUMMARY_DAYS)
+            summaries.writeByFetch(treeUri, summaryDays, zone, exportedAt)
+        } else {
+            emptyList()
+        }
         outcomes += summaryOutcomes
 
         history.insert(

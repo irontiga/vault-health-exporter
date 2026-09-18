@@ -3,9 +3,11 @@ package com.vaulthealth.exporter.storage
 import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.vaulthealth.core.model.VheJson
 import com.vaulthealth.core.token.TokenErrorKind
@@ -22,6 +24,12 @@ data class VaultPrefsState(
     val cadence: ScheduleCadence,
     /** Foreground watcher poll interval in seconds; 0 means the watcher is off. */
     val watcherSeconds: Int,
+    /** Write daily Markdown summaries. */
+    val summariesEnabled: Boolean,
+    /** Export exercise GPS routes (foreground only). */
+    val routesEnabled: Boolean,
+    /** Record types to export by wire name; empty means every supported type. */
+    val selectedTypes: Set<String>,
     val changeToken: String?,
     val tokenError: TokenErrorKind,
     val lastSnapshotAt: String?,
@@ -42,6 +50,9 @@ class VaultPrefs(private val context: Context) {
         val VAULT_URI = stringPreferencesKey("vault_tree_uri")
         val SCHEDULE = stringPreferencesKey("schedule_cadence")
         val WATCHER_SECONDS = intPreferencesKey("watcher_seconds")
+        val SUMMARIES = booleanPreferencesKey("summaries_enabled")
+        val ROUTES = booleanPreferencesKey("routes_enabled")
+        val SELECTED_TYPES = stringSetPreferencesKey("selected_types")
         val CHANGE_TOKEN = stringPreferencesKey("change_token")
         val TOKEN_ERROR = stringPreferencesKey("token_error")
         val LAST_SNAPSHOT_AT = stringPreferencesKey("last_snapshot_at")
@@ -58,6 +69,9 @@ class VaultPrefs(private val context: Context) {
             cadence = prefs[Keys.SCHEDULE]?.let { runCatching { ScheduleCadence.valueOf(it) }.getOrNull() }
                 ?: ScheduleCadence.NONE,
             watcherSeconds = prefs[Keys.WATCHER_SECONDS] ?: 0,
+            summariesEnabled = prefs[Keys.SUMMARIES] ?: true,
+            routesEnabled = prefs[Keys.ROUTES] ?: true,
+            selectedTypes = prefs[Keys.SELECTED_TYPES] ?: emptySet(),
             changeToken = prefs[Keys.CHANGE_TOKEN],
             tokenError = prefs[Keys.TOKEN_ERROR]?.let { runCatching { TokenErrorKind.valueOf(it) }.getOrNull() }
                 ?: TokenErrorKind.NONE,
@@ -79,6 +93,15 @@ class VaultPrefs(private val context: Context) {
 
     suspend fun setWatcherSeconds(seconds: Int) =
         context.dataStore.edit { it[Keys.WATCHER_SECONDS] = seconds }
+
+    suspend fun setSummariesEnabled(enabled: Boolean) =
+        context.dataStore.edit { it[Keys.SUMMARIES] = enabled }
+
+    suspend fun setRoutesEnabled(enabled: Boolean) =
+        context.dataStore.edit { it[Keys.ROUTES] = enabled }
+
+    suspend fun setSelectedTypes(types: Set<String>) =
+        context.dataStore.edit { it[Keys.SELECTED_TYPES] = types }
 
     suspend fun setChangeToken(token: String?) = context.dataStore.edit { prefs ->
         if (token == null) prefs.remove(Keys.CHANGE_TOKEN) else prefs[Keys.CHANGE_TOKEN] = token

@@ -16,6 +16,7 @@ import com.vaulthealth.exporter.domain.WriteOutcome
  */
 private const val VERIFY_ATTEMPTS = 4
 private const val VERIFY_DELAY_MS = 750L
+private const val LOG_TAG = "VaultWriter"
 
 class VaultWriter(private val context: Context) {
 
@@ -57,14 +58,15 @@ class VaultWriter(private val context: Context) {
             ?: return WriteOutcome.Failed("Vault folder is not accessible: $dirPath")
         if (child(dir, fileName) != null) return WriteOutcome.AlreadyExists(fileName)
 
-        val tempName = "$fileName.tmp"
+        val tempName = "$fileName.${System.nanoTime()}.tmp"
         child(dir, tempName)?.let { runCatching { DocumentsContract.deleteDocument(resolver, it) } }
 
         val tempUri = createDocument(dir, tempName)
             ?: return WriteOutcome.Failed("Could not create $tempName")
         val bytes = content.toByteArray(Charsets.UTF_8)
         try {
-            resolver.openOutputStream(tempUri, "w")?.use { stream ->
+            // "wt" truncates; "w" does not on Android, which can leave stale bytes behind.
+            resolver.openOutputStream(tempUri, "wt")?.use { stream ->
                 stream.write(bytes)
                 stream.flush()
             } ?: return WriteOutcome.Failed("Could not open $tempName for writing")
@@ -181,7 +183,9 @@ class VaultWriter(private val context: Context) {
      */
     fun openImmutable(treeUri: Uri, dirPath: String, fileName: String): StreamingExport? {
         val dir = findOrCreateDir(treeUri, segments(dirPath)) ?: return null
-        val tempName = "$fileName.tmp"
+        // Unique temp name and truncating mode: a reused temp with stale bytes would corrupt the
+        // checksum, and "w" does not truncate on Android.
+        val tempName = "$fileName.${System.nanoTime()}.tmp"
         child(dir, tempName)?.let { runCatching { DocumentsContract.deleteDocument(resolver, it) } }
         val tempUri = createDocument(dir, tempName) ?: return null
         return runCatching { StreamingExport(tempUri, fileName) }.getOrNull()
@@ -196,7 +200,7 @@ class VaultWriter(private val context: Context) {
         // source of truth and the read-back is only used to confirm the provider stored it.
         private val payloadDigest = java.security.MessageDigest.getInstance("SHA-256")
         private val fileDigest = java.security.MessageDigest.getInstance("SHA-256")
-        private val output = resolver.openOutputStream(tempUri, "w")!!.buffered()
+        private val output = resolver.openOutputStream(tempUri, "wt")!!.buffered()
         private var byteCount = 0
 
         fun append(text: String): StreamingExport {
@@ -209,18 +213,16 @@ class VaultWriter(private val context: Context) {
         }
 
         fun finishWithManifest(buildManifest: (payloadSha256: String) -> String): WriteOutcome {
+            val payloadSha = Sha256.hex(payloadDigest.digest())
+            val payloadBytes = byteCount
+
+            // Write the manifest on the SAME stream: reopening in append mode is provider
+            // dependent and was a source of corrupt output.
+            val manifestBytes = (buildManifest(payloadSha) + "\n").toByteArray(Charsets.UTF_8)
+            fileDigest.update(manifestBytes)
+            output.write(manifestBytes)
             output.flush()
             output.close()
-            val payloadSha = Sha256.hex(payloadDigest.digest())
-
-            val manifestBytes = (buildManifest(payloadSha) + "\n").toByteArray(Charsets.UTF_8)
-            runCatching {
-                resolver.openOutputStream(tempUri, "wa")?.use { stream ->
-                    stream.write(manifestBytes)
-                    stream.flush()
-                } ?: error("append not supported")
-            }.onFailure { return WriteOutcome.Failed("Could not append manifest: ${it.message}") }
-            fileDigest.update(manifestBytes)
             val fileSha = Sha256.hex(fileDigest.digest())
             byteCount += manifestBytes.size
 
@@ -231,22 +233,34 @@ class VaultWriter(private val context: Context) {
             if (actualName != null && actualName != finalName) {
                 return WriteOutcome.Failed("Provider renamed $finalName to $actualName")
             }
+            val readBackSha = hashOf(renamed)
+            val readBackBytes = sizeOf(renamed)
+            android.util.Log.i(
+                LOG_TAG,
+                "streamed $finalName payloadSha=$payloadSha payloadBytes=$payloadBytes " +
+                    "fileSha=$fileSha totalBytes=$byteCount " +
+                    "readBackSha=$readBackSha readBackBytes=$readBackBytes",
+            )
             return WriteOutcome.Written(
                 fileName = finalName,
                 sha256 = fileSha,
                 bytes = byteCount,
-                verified = confirmStored(renamed, fileSha),
+                verified = readBackSha == fileSha,
             )
         }
 
-        /** Providers may lag behind a write; retry the confirmation a few times. */
-        private fun confirmStored(uri: Uri, expected: String): Boolean {
-            repeat(VERIFY_ATTEMPTS) { attempt ->
-                if (hashOf(uri) == expected) return true
-                if (attempt < VERIFY_ATTEMPTS - 1) Thread.sleep(VERIFY_DELAY_MS)
+        private fun sizeOf(uri: Uri): Long? = runCatching {
+            resolver.openInputStream(uri)?.use { input ->
+                var total = 0L
+                val buffer = ByteArray(1 shl 16)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    total += read
+                }
+                total
             }
-            return false
-        }
+        }.getOrNull()
 
         private fun hashOf(uri: Uri): String? = runCatching {
             val md = java.security.MessageDigest.getInstance("SHA-256")

@@ -113,6 +113,14 @@ object HealthPermissions {
 
     fun typeOf(record: Record): RecordType? = bySimpleName[record.javaClass.simpleName]
 
+    /** Record classes to read: every supported type when [selectedWireNames] is empty. */
+    fun kClassesFor(selectedWireNames: Set<String>): List<KClass<out Record>> =
+        if (selectedWireNames.isEmpty()) {
+            recordKClasses.map { it.second }
+        } else {
+            recordKClasses.filter { it.first.wireName in selectedWireNames }.map { it.second }
+        }
+
     val slots: List<PermissionSlot> = recordKClasses.mapNotNull { (type, klass) ->
         runCatching { PermissionSlot(type, HealthPermission.getReadPermission(klass)) }.getOrNull()
     }
