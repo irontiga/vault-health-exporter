@@ -64,7 +64,9 @@ class WatcherService : Service() {
                         // READ_EXERCISE_ROUTES has not been granted yet).
                         container.deltaEngine.run(treeUri, ZoneId.systemDefault(), allowRoutes = prefs.routesEnabled)
                     }.getOrNull()
-                    updateNotification(describe(result))
+                    val message = describe(result)
+                    updateNotification(message)
+                    runCatching { container.prefs.recordWatchCheck(java.time.Instant.now().toString(), message) }
                 } else {
                     updateNotification(getString(R.string.watcher_no_folder))
                 }
@@ -75,8 +77,10 @@ class WatcherService : Service() {
     }
 
     private fun describe(run: DeltaRun?): String = when (run) {
-        is DeltaRun.Completed -> "Exported ${run.fileName} (${run.upserts} new)"
-        DeltaRun.NoChanges -> getString(R.string.watcher_idle)
+        is DeltaRun.Completed -> "Exported ${run.upserts} new or changed" +
+            (if (run.deletions > 0) " and ${run.deletions} deleted" else "") +
+            " record(s)"
+        DeltaRun.NoChanges -> "No new Health Connect changes"
         is DeltaRun.NeedsSnapshot -> "Snapshot needed"
         is DeltaRun.Failed -> "Export failed: ${run.reason}"
         null -> getString(R.string.watcher_running)

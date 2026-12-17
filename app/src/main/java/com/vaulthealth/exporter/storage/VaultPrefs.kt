@@ -34,8 +34,14 @@ data class VaultPrefsState(
     val tokenError: TokenErrorKind,
     val lastSnapshotAt: String?,
     val lastSnapshotFile: String?,
+    val lastSnapshotRecords: Int?,
     val lastDeltaAt: String?,
     val lastDeltaFile: String?,
+    val lastDeltaRecords: Int?,
+    val lastRouteAt: String?,
+    val lastRouteCount: Int?,
+    val lastWatchAt: String?,
+    val lastWatchMessage: String?,
     val pendingRoutes: List<PendingRouteConsent>,
     val lastMessage: String?,
 )
@@ -57,8 +63,14 @@ class VaultPrefs(private val context: Context) {
         val TOKEN_ERROR = stringPreferencesKey("token_error")
         val LAST_SNAPSHOT_AT = stringPreferencesKey("last_snapshot_at")
         val LAST_SNAPSHOT_FILE = stringPreferencesKey("last_snapshot_file")
+        val LAST_SNAPSHOT_RECORDS = intPreferencesKey("last_snapshot_records")
         val LAST_DELTA_AT = stringPreferencesKey("last_delta_at")
         val LAST_DELTA_FILE = stringPreferencesKey("last_delta_file")
+        val LAST_DELTA_RECORDS = intPreferencesKey("last_delta_records")
+        val LAST_ROUTE_AT = stringPreferencesKey("last_route_at")
+        val LAST_ROUTE_COUNT = intPreferencesKey("last_route_count")
+        val LAST_WATCH_AT = stringPreferencesKey("last_watch_at")
+        val LAST_WATCH_MESSAGE = stringPreferencesKey("last_watch_message")
         val PENDING_ROUTES = stringPreferencesKey("pending_route_consent")
         val LAST_MESSAGE = stringPreferencesKey("last_message")
     }
@@ -77,8 +89,14 @@ class VaultPrefs(private val context: Context) {
                 ?: TokenErrorKind.NONE,
             lastSnapshotAt = prefs[Keys.LAST_SNAPSHOT_AT],
             lastSnapshotFile = prefs[Keys.LAST_SNAPSHOT_FILE],
+            lastSnapshotRecords = prefs[Keys.LAST_SNAPSHOT_RECORDS],
             lastDeltaAt = prefs[Keys.LAST_DELTA_AT],
             lastDeltaFile = prefs[Keys.LAST_DELTA_FILE],
+            lastDeltaRecords = prefs[Keys.LAST_DELTA_RECORDS],
+            lastRouteAt = prefs[Keys.LAST_ROUTE_AT],
+            lastRouteCount = prefs[Keys.LAST_ROUTE_COUNT],
+            lastWatchAt = prefs[Keys.LAST_WATCH_AT],
+            lastWatchMessage = prefs[Keys.LAST_WATCH_MESSAGE],
             pendingRoutes = prefs[Keys.PENDING_ROUTES]?.let(::decodeRoutes) ?: emptyList(),
             lastMessage = prefs[Keys.LAST_MESSAGE],
         )
@@ -110,14 +128,26 @@ class VaultPrefs(private val context: Context) {
     suspend fun setTokenError(kind: TokenErrorKind) =
         context.dataStore.edit { it[Keys.TOKEN_ERROR] = kind.name }
 
-    suspend fun recordSnapshot(at: String, fileName: String) = context.dataStore.edit {
+    suspend fun recordSnapshot(at: String, fileName: String, records: Int) = context.dataStore.edit {
         it[Keys.LAST_SNAPSHOT_AT] = at
         it[Keys.LAST_SNAPSHOT_FILE] = fileName
+        it[Keys.LAST_SNAPSHOT_RECORDS] = records
     }
 
-    suspend fun recordDelta(at: String, fileName: String) = context.dataStore.edit {
+    suspend fun recordDelta(at: String, fileName: String, records: Int) = context.dataStore.edit {
         it[Keys.LAST_DELTA_AT] = at
         it[Keys.LAST_DELTA_FILE] = fileName
+        it[Keys.LAST_DELTA_RECORDS] = records
+    }
+
+    suspend fun recordRoute(at: String, count: Int) = context.dataStore.edit {
+        it[Keys.LAST_ROUTE_AT] = at
+        it[Keys.LAST_ROUTE_COUNT] = count
+    }
+
+    suspend fun recordWatchCheck(at: String, message: String) = context.dataStore.edit {
+        it[Keys.LAST_WATCH_AT] = at
+        it[Keys.LAST_WATCH_MESSAGE] = message
     }
 
     suspend fun setLastMessage(message: String) =

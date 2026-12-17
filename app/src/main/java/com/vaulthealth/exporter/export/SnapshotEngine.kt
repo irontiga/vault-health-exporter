@@ -174,7 +174,7 @@ class SnapshotEngine(
         outcomes += writer.writeChecksum(treeUri, VaultPaths.SNAPSHOTS, fileName, fileOutcome.sha256)
         prefs.setChangeToken(tokenBefore)
         prefs.setTokenError(TokenErrorKind.NONE)
-        prefs.recordSnapshot(exportedAt.toString(), fileName)
+        prefs.recordSnapshot(exportedAt.toString(), fileName, total)
         prefs.setLastMessage("Snapshot $fileName written ($total records)")
         prefs.setPendingRoutes(pendingRoutes)
 

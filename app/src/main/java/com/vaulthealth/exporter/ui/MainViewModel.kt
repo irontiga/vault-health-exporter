@@ -60,8 +60,14 @@ data class UiState(
     val tokenWarning: String? = null,
     val lastSnapshotAt: String? = null,
     val lastSnapshotFile: String? = null,
+    val lastSnapshotRecords: Int? = null,
     val lastDeltaAt: String? = null,
     val lastDeltaFile: String? = null,
+    val lastDeltaRecords: Int? = null,
+    val lastRouteAt: String? = null,
+    val lastRouteCount: Int? = null,
+    val lastWatchAt: String? = null,
+    val lastWatchMessage: String? = null,
     val pendingRoutes: List<PendingRouteConsent> = emptyList(),
     val routeImportSessionId: String? = null,
     val history: List<ExportRecordEntity> = emptyList(),
@@ -435,6 +441,9 @@ class MainViewModel(
             .filter { it.permission !in mine.granted }
             .map { it.recordType.wireName }
         val allTypes = HealthPermissions.recordKClasses.map { it.first.wireName }
+        val latestSnapshot = history.firstOrNull { it.kind == "snapshot" && it.status == "written" }
+        val latestDelta = history.firstOrNull { it.kind == "delta" && it.status == "written" }
+        val latestRoute = history.firstOrNull { it.kind == "route" && it.status == "written" }
         return UiState(
             availability = mine.availability,
             vaultName = prefs.treeUri?.let { uri ->
@@ -461,13 +470,19 @@ class MainViewModel(
                 } else {
                     null
                 },
-            lastSnapshotAt = prefs.lastSnapshotAt,
-            lastSnapshotFile = prefs.lastSnapshotFile,
-            lastDeltaAt = prefs.lastDeltaAt,
-            lastDeltaFile = prefs.lastDeltaFile,
+            lastSnapshotAt = prefs.lastSnapshotAt ?: latestSnapshot?.createdAt,
+            lastSnapshotFile = prefs.lastSnapshotFile ?: latestSnapshot?.fileName,
+            lastSnapshotRecords = prefs.lastSnapshotRecords ?: latestSnapshot?.recordCount,
+            lastDeltaAt = prefs.lastDeltaAt ?: latestDelta?.createdAt,
+            lastDeltaFile = prefs.lastDeltaFile ?: latestDelta?.fileName,
+            lastDeltaRecords = prefs.lastDeltaRecords ?: latestDelta?.let { it.upserts + it.deletions },
+            lastRouteAt = prefs.lastRouteAt ?: latestRoute?.createdAt,
+            lastRouteCount = prefs.lastRouteCount ?: latestRoute?.recordCount,
+            lastWatchAt = prefs.lastWatchAt,
+            lastWatchMessage = prefs.lastWatchMessage,
             pendingRoutes = prefs.pendingRoutes,
             routeImportSessionId = mine.flags.routeImportSessionId,
-            history = history.take(3),
+            history = history.take(10),
             status = mine.status.ifBlank { prefs.lastMessage ?: "" },
             busy = mine.busy,
         )

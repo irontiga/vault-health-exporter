@@ -13,8 +13,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -27,12 +29,23 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import com.vaulthealth.exporter.domain.ScheduleCadence
 import com.vaulthealth.exporter.hc.SdkAvailability
+import com.vaulthealth.exporter.storage.db.ExportRecordEntity
+import java.time.Instant
 import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+
+private enum class Tone { GOOD, INFO, WARN, BAD }
+
+private data class StatusView(val headline: String, val detail: String, val tone: Tone)
 
 @Composable
 fun HomeScreen(
@@ -58,6 +71,8 @@ fun HomeScreen(
     onRefresh: () -> Unit,
 ) {
     var showTypes by remember { mutableStateOf(false) }
+    val status = statusView(state)
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -67,92 +82,99 @@ fun HomeScreen(
     ) {
         Text("Vault Health Exporter", style = MaterialTheme.typography.titleLarge)
 
-        Card(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Line(
-                    "Health Connect",
-                    when (state.availability) {
-                        SdkAvailability.AVAILABLE -> "ready"
-                        SdkAvailability.UPDATE_REQUIRED -> "needs update"
-                        SdkAvailability.NOT_SUPPORTED -> "unavailable"
-                    },
-                )
-                Line("Snapshot", shortName(state.lastSnapshotFile))
-                Line("Delta", shortName(state.lastDeltaFile))
-                if (state.tokenWarning != null && !state.changeTokenPresent) {
-                    Text("Snapshot required first", color = MaterialTheme.colorScheme.error)
-                }
-            }
-        }
+        StatusCard(state, status)
 
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.fillMaxWidth(0.62f)) {
-                        Line("Folder", state.vaultName ?: "none")
-                        Line("Writable", if (state.vaultWritable) "yes" else "no")
+                    Column(Modifier.fillMaxWidth(0.68f)) {
+                        KeyValue("Folder", state.vaultName ?: "none chosen")
+                        KeyValue("Writable", if (state.vaultWritable) "✓ yes" else "✗ no")
                     }
                     OutlinedButton(onClick = onSelectFolder) { Text("Change") }
                 }
-            }
-        }
-
-        Card(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                HorizontalDivider(Modifier.padding(vertical = 2.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        "Data types ${state.grantedCount}/${state.totalCount}",
-                        Modifier.fillMaxWidth(0.55f),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Button(onClick = onRequestPermissions) { Text("Grant") }
+                    Column(Modifier.fillMaxWidth(0.68f)) {
+                        Text(
+                            "Health Connect access",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            "${state.grantedCount} of ${state.totalCount} data types allowed",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        if (state.missingTypes.isNotEmpty()) {
+                            Text(
+                                "Missing: ${state.missingTypes.joinToString(", ")}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    OutlinedButton(onClick = onRequestPermissions) { Text("Grant") }
                 }
-                if (!state.historyGranted) {
+                if (state.historyGranted) {
+                    Text("History access: ✓ allowed", style = MaterialTheme.typography.bodySmall)
+                } else {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("History", Modifier.fillMaxWidth(0.55f))
+                        Text("History access", Modifier.fillMaxWidth(0.68f))
                         OutlinedButton(onClick = onRequestHistory) { Text("Grant") }
                     }
                 }
-                if (!state.backgroundGranted) {
+                if (state.backgroundGranted) {
+                    Text("Background access: ✓ allowed", style = MaterialTheme.typography.bodySmall)
+                } else {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("Background", Modifier.fillMaxWidth(0.55f))
+                        Text("Background access", Modifier.fillMaxWidth(0.68f))
                         OutlinedButton(onClick = onRequestBackground) { Text("Grant") }
                     }
                 }
-                if (state.missingTypes.isNotEmpty()) {
-                    Text(
-                        "Missing: ${state.missingTypes.joinToString(", ")}",
-                        style = MaterialTheme.typography.bodySmall,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+                Text(
+                    "GPS route access: " + if (state.routesGranted) "✓ allowed" else "not granted yet",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (state.routesGranted) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.error,
+                )
                 OutlinedButton(onClick = onOpenHealthConnect) { Text("Open Health Connect") }
             }
         }
 
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Export", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    "Export new changes now",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Button(onClick = onExportNow, modifier = Modifier.fillMaxWidth(), enabled = !state.busy) {
+                    Text("Check Health Connect for changes")
+                }
+                HorizontalDivider(Modifier.padding(vertical = 2.dp))
+                Text("Full snapshot", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = { onSnapshotPreset(30) }) { Text("30d") }
-                    Button(onClick = { onSnapshotPreset(90) }) { Text("90d") }
-                    Button(onClick = { onSnapshotPreset(365) }) { Text("365d") }
-                    Button(onClick = onSnapshotAllTime) { Text("All time") }
+                    OutlinedButton(onClick = { onSnapshotPreset(30) }) { Text("30d") }
+                    OutlinedButton(onClick = { onSnapshotPreset(90) }) { Text("90d") }
+                    OutlinedButton(onClick = { onSnapshotPreset(365) }) { Text("365d") }
+                    OutlinedButton(onClick = onSnapshotAllTime) { Text("All time") }
                 }
                 CustomRange(onSnapshotCustom)
-                Button(onClick = onExportNow, modifier = Modifier.fillMaxWidth()) { Text("Export now") }
+                HorizontalDivider(Modifier.padding(vertical = 2.dp))
+                Text("Automatic checks while running", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    CadenceChip("Off", state.cadence == ScheduleCadence.NONE) { onSetCadence(ScheduleCadence.NONE) }
-                    CadenceChip("Daily", state.cadence == ScheduleCadence.DAILY) { onSetCadence(ScheduleCadence.DAILY) }
-                    CadenceChip("Weekly", state.cadence == ScheduleCadence.WEEKLY) { onSetCadence(ScheduleCadence.WEEKLY) }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Watch", Modifier.fillMaxWidth(0.18f))
                     CadenceChip("Off", state.watcherSeconds == 0) { onSetWatcher(0) }
                     CadenceChip("1m", state.watcherSeconds == 60) { onSetWatcher(60) }
                     CadenceChip("5m", state.watcherSeconds == 300) { onSetWatcher(300) }
                     CadenceChip("15m", state.watcherSeconds == 900) { onSetWatcher(900) }
+                }
+                Text("Scheduled backup", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    CadenceChip("Off", state.cadence == ScheduleCadence.NONE) { onSetCadence(ScheduleCadence.NONE) }
+                    CadenceChip("Daily", state.cadence == ScheduleCadence.DAILY) { onSetCadence(ScheduleCadence.DAILY) }
+                    CadenceChip("Weekly", state.cadence == ScheduleCadence.WEEKLY) { onSetCadence(ScheduleCadence.WEEKLY) }
                 }
             }
         }
@@ -161,7 +183,7 @@ fun HomeScreen(
             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Export options", style = MaterialTheme.typography.titleSmall)
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Summaries", Modifier.fillMaxWidth(0.42f))
+                    Text("Daily summaries", Modifier.fillMaxWidth(0.42f))
                     CadenceChip("On", state.summariesEnabled) { onSetSummaries(true) }
                     CadenceChip("Off", !state.summariesEnabled) { onSetSummaries(false) }
                 }
@@ -172,7 +194,7 @@ fun HomeScreen(
                 }
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        "Types ${state.enabledTypeCount}/${state.allTypes.size}",
+                        "Record types ${state.enabledTypeCount}/${state.allTypes.size}",
                         Modifier.fillMaxWidth(0.42f),
                     )
                     OutlinedButton(onClick = { showTypes = true }) { Text("Choose") }
@@ -193,64 +215,237 @@ fun HomeScreen(
 
         if (state.routeImportSessionId != null) {
             Card(Modifier.fillMaxWidth()) {
-                Row(
-                    Modifier.padding(12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("GPS routes need access", style = MaterialTheme.typography.titleSmall)
                     Text(
-                        "GPS routes" + if (state.pendingRoutes.isNotEmpty()) " (${state.pendingRoutes.size})" else "",
-                        Modifier.fillMaxWidth(0.55f),
+                        "Some workouts have GPS routes stored in Health Connect, but route access has not been granted yet.",
+                        style = MaterialTheme.typography.bodySmall,
                     )
-                    Button(onClick = { onGrantRoute(state.routeImportSessionId) }) { Text("Import") }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            if (state.pendingRoutes.isNotEmpty()) "${state.pendingRoutes.size} sessions waiting" else "Route access needed",
+                            Modifier.fillMaxWidth(0.6f),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        Button(onClick = { onGrantRoute(state.routeImportSessionId) }) {
+                            Text(if (state.routesGranted) "Export routes" else "Grant & export")
+                        }
+                    }
                 }
             }
         }
 
         Card(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text("Recent", style = MaterialTheme.typography.titleSmall)
+            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Recent exports", style = MaterialTheme.typography.titleSmall)
                 if (state.history.isEmpty()) {
-                    Text("none", style = MaterialTheme.typography.bodySmall)
+                    Text(
+                        "Nothing exported yet. Run a snapshot or check for changes above.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 } else {
-                    state.history.forEach { entry ->
-                        Text(
-                            "${entry.kind} · ${shortName(entry.fileName)} · ${entry.recordCount}" +
-                                if (entry.verified) " · ok" else " · unverified",
-                            style = MaterialTheme.typography.bodySmall,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+                    state.history.forEach { entry -> HistoryRow(entry) }
                 }
             }
         }
 
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(onClick = onRefresh) { Text("Refresh") }
-            OutlinedButton(onClick = onVerify) { Text("Verify") }
-            if (state.status.isNotBlank()) {
-                Text(
-                    state.status,
-                    style = MaterialTheme.typography.bodySmall,
-                    maxLines = 3,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
+            OutlinedButton(onClick = onVerify) { Text("Verify files") }
+        }
+        if (state.status.isNotBlank() && !state.busy) {
+            Text(
+                state.status,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
 }
 
 @Composable
-private fun Line(label: String, value: String) {
+private fun StatusCard(state: UiState, view: StatusView) {
+    val container = when (view.tone) {
+        Tone.GOOD -> MaterialTheme.colorScheme.primaryContainer
+        Tone.INFO -> MaterialTheme.colorScheme.surfaceVariant
+        Tone.WARN -> MaterialTheme.colorScheme.tertiaryContainer
+        Tone.BAD -> MaterialTheme.colorScheme.errorContainer
+    }
+    val content = when (view.tone) {
+        Tone.GOOD -> MaterialTheme.colorScheme.onPrimaryContainer
+        Tone.INFO -> MaterialTheme.colorScheme.onSurfaceVariant
+        Tone.WARN -> MaterialTheme.colorScheme.onTertiaryContainer
+        Tone.BAD -> MaterialTheme.colorScheme.onErrorContainer
+    }
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = container, contentColor = content),
+    ) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(view.headline, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            Text(view.detail, style = MaterialTheme.typography.bodyMedium)
+            HorizontalDivider(Modifier.padding(vertical = 8.dp), color = content.copy(alpha = 0.25f))
+            StatusLine(
+                "Last snapshot",
+                state.lastSnapshotAt?.let {
+                    friendlyTime(it) + (state.lastSnapshotRecords?.let { n -> " · ${formatCount(n)} records" } ?: "")
+                } ?: "Never — run a snapshot",
+                content,
+            )
+            StatusLine(
+                "Last changes",
+                state.lastDeltaAt?.let {
+                    friendlyTime(it) + (state.lastDeltaRecords?.let { n -> " · ${formatCount(n)} records" } ?: "")
+                } ?: "None exported yet",
+                content,
+            )
+            StatusLine(
+                "GPS routes",
+                state.lastRouteAt?.let {
+                    friendlyTime(it) + (state.lastRouteCount?.let { n -> " · ${formatCount(n)} routes" } ?: "")
+                } ?: "No route export yet",
+                content,
+            )
+        }
+    }
+}
+
+@Composable
+private fun StatusLine(label: String, value: String, color: Color) {
+    Row(Modifier.fillMaxWidth()) {
+        Text(label, Modifier.fillMaxWidth(0.38f), style = MaterialTheme.typography.bodySmall, color = color.copy(alpha = 0.75f))
+        Text(value, style = MaterialTheme.typography.bodySmall, color = color, maxLines = 2, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+private fun statusView(state: UiState): StatusView {
+    val lastWatchFailed = state.lastWatchMessage?.startsWith("Export failed", ignoreCase = true) == true
+    val lastWatchExported = state.lastWatchMessage?.startsWith("Exported", ignoreCase = true) == true
+    val manualFailed = state.status.contains("failed", ignoreCase = true)
+    return when {
+        state.busy -> StatusView("Exporting…", state.status.ifBlank { "Reading Health Connect and writing files…" }, Tone.INFO)
+        state.availability != SdkAvailability.AVAILABLE -> StatusView(
+            "Health Connect unavailable",
+            if (state.availability == SdkAvailability.UPDATE_REQUIRED) "Update Health Connect on the phone first." else "This device does not support Health Connect.",
+            Tone.BAD,
+        )
+        state.vaultName == null -> StatusView("Choose an export folder", "Pick a folder that Syncthing syncs to your server.", Tone.WARN)
+        !state.vaultWritable -> StatusView("Folder is not writable", "Tap Change and choose the folder again.", Tone.BAD)
+        state.grantedCount < state.totalCount -> StatusView(
+            "Health Connect access incomplete",
+            "${state.totalCount - state.grantedCount} data types still need permission. Tap Grant.",
+            Tone.WARN,
+        )
+        state.tokenWarning != null -> StatusView("Snapshot needed", state.tokenWarning, Tone.WARN)
+        lastWatchFailed || manualFailed -> StatusView(
+            "Export problem",
+            state.lastWatchMessage ?: state.status.ifBlank { "Check the message below and retry." },
+            Tone.BAD,
+        )
+        state.watcherSeconds > 0 && state.lastWatchAt != null -> {
+            if (lastWatchExported) {
+                StatusView("Exported just now", "${friendlyTime(state.lastWatchAt)} · ${state.lastWatchMessage}", Tone.GOOD)
+            } else {
+                StatusView("All caught up", "Checked ${friendlyTime(state.lastWatchAt)} · ${state.lastWatchMessage ?: "no new changes"}", Tone.GOOD)
+            }
+        }
+        state.watcherSeconds > 0 -> StatusView(
+            "Watching Health Connect",
+            "Automatic check every ${watchLabel(state.watcherSeconds)} — waiting for first check.",
+            Tone.INFO,
+        )
+        state.cadence != ScheduleCadence.NONE -> StatusView(
+            "Scheduled backup on",
+            "${cadenceLabel(state.cadence)} export is scheduled. " +
+                (state.lastDeltaAt?.let { "Last changes: ${friendlyTime(it)}." } ?: ""),
+            Tone.INFO,
+        )
+        state.lastDeltaAt != null || state.lastSnapshotAt != null -> StatusView(
+            "Manual exports only",
+            "Automatic checks are off. Turn on an automatic check below to export new data automatically.",
+            Tone.INFO,
+        )
+        else -> StatusView("Ready to export", "Run a snapshot to export all history, or turn on automatic checks.", Tone.INFO)
+    }
+}
+
+@Composable
+private fun HistoryRow(entry: ExportRecordEntity) {
+    val label = when (entry.kind) {
+        "snapshot" -> "Snapshot"
+        "delta" -> "New changes"
+        "route" -> "GPS routes"
+        else -> entry.kind
+    }
+    val detail = when (entry.kind) {
+        "snapshot" -> "${formatCount(entry.recordCount)} records"
+        "delta" -> buildString {
+            append(formatCount(entry.upserts))
+            append(" changed")
+            if (entry.deletions > 0) append(" · ${formatCount(entry.deletions)} deleted")
+            if (entry.summaries > 0) append(" · ${formatCount(entry.summaries)} summaries")
+        }
+        "route" -> "${formatCount(entry.recordCount)} routes"
+        else -> "${formatCount(entry.recordCount)} records"
+    }
+    Column(Modifier.padding(vertical = 3.dp), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(label, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+            Text(friendlyTime(entry.createdAt), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Text(
+            "$detail · ${if (entry.verified) "verified ✓" else "unverified"} · ${shortName(entry.fileName)}",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun KeyValue(label: String, value: String) {
     Row {
-        Text(label, Modifier.fillMaxWidth(0.35f), style = MaterialTheme.typography.bodyMedium)
-        Text(value, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(label, Modifier.fillMaxWidth(0.38f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(value, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
 @Composable
 private fun CadenceChip(text: String, selected: Boolean, onClick: () -> Unit) {
     FilterChip(selected = selected, onClick = onClick, label = { Text(text) })
+}
+
+private fun parseInstant(iso: String?): Instant? =
+    iso?.let { runCatching { Instant.parse(it) }.getOrNull() }
+
+private fun friendlyTime(iso: String?): String {
+    val instant = parseInstant(iso) ?: return "never"
+    val zone = ZoneId.systemDefault()
+    val dt = instant.atZone(zone)
+    val today = LocalDate.now(zone)
+    val time = dt.format(DateTimeFormatter.ofPattern("HH:mm"))
+    return when (dt.toLocalDate()) {
+        today -> "Today $time"
+        today.minusDays(1) -> "Yesterday $time"
+        else -> dt.format(DateTimeFormatter.ofPattern("d MMM HH:mm"))
+    }
+}
+
+private fun formatCount(n: Int): String = String.format(Locale.getDefault(), "%,d", n)
+
+private fun watchLabel(seconds: Int): String = when (seconds) {
+    60 -> "1 min"
+    300 -> "5 min"
+    900 -> "15 min"
+    else -> "${seconds}s"
+}
+
+private fun cadenceLabel(cadence: ScheduleCadence): String = when (cadence) {
+    ScheduleCadence.DAILY -> "Daily"
+    ScheduleCadence.WEEKLY -> "Weekly"
+    ScheduleCadence.NONE -> "Off"
 }
 
 private fun shortName(fileName: String?): String {

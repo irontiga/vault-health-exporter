@@ -127,7 +127,7 @@ class DeltaEngine(
                 // Only now is it safe to advance the token.
                 prefs.setChangeToken(outcome.nextToken)
                 prefs.setTokenError(TokenErrorKind.NONE)
-                prefs.recordDelta(exportedAt.toString(), fileName)
+                prefs.recordDelta(exportedAt.toString(), fileName, upserts.size + tombstones.size)
                 prefs.setLastMessage(
                     "Delta $fileName: ${upserts.size} upserts, ${tombstones.size} deletions",
                 )
@@ -199,6 +199,7 @@ class DeltaEngine(
             return DeltaRun.Failed("Could not write route patch $fileName")
         }
         writer.writeChecksum(treeUri, VaultPaths.DELTAS, fileName, built.fileSha256)
+        prefs.recordRoute(exportedAt.toString(), records.size)
         history.insert(
             ExportRecordEntity(
                 fileName = fileName,
