@@ -59,7 +59,10 @@ class WatcherService : Service() {
                 val treeUri = prefs.treeUri?.let(Uri::parse)
                 if (treeUri != null) {
                     val result = runCatching {
-                        container.deltaEngine.run(treeUri, ZoneId.systemDefault(), allowRoutes = false)
+                        // The watcher is a foreground service; collect routes with new exercise
+                        // sessions when enabled (RecordMapper still reports consent_required if
+                        // READ_EXERCISE_ROUTES has not been granted yet).
+                        container.deltaEngine.run(treeUri, ZoneId.systemDefault(), allowRoutes = prefs.routesEnabled)
                     }.getOrNull()
                     updateNotification(describe(result))
                 } else {

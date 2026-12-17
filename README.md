@@ -35,7 +35,7 @@ Health Connect ──► Vault Health Exporter ──► <your folder>/snapshots
   so a short poll is the only way to get close to real time; it is off by default.
 - **All record types** — every Health Connect record type (41 today) is exported. Types without a
   hand-written mapping go through a generic reflective mapper, so newly added types still export.
-- **GPS routes** — opt-in, foreground-only; see [Exercise routes](#exercise-routes-gps).
+- **GPS routes** — opt-in; the foreground watcher collects routes for new exercise sessions once route access is granted, and the first snapshot/import prompts for route consent. WorkManager background runs remain route-free; see [Exercise routes](#exercise-routes-gps).
 
 ---
 
@@ -134,8 +134,9 @@ and cycling cadence by `READ_EXERCISE`.
 
 ### Exercise routes (GPS)
 
-Routes are only read in the foreground and written to their own immutable file; background work
-records `consent_required`/`no_data` and never collects routes.
+Routes are only read in the foreground and written to their own immutable file; the foreground
+watcher collects them for new sessions once route access is granted, while WorkManager
+background work records `consent_required`/`no_data` and never collects routes.
 
 Where the data comes from matters:
 
