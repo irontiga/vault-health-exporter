@@ -141,6 +141,21 @@ class VaultWriter(private val context: Context) {
         return readUri(uri)
     }
 
+    fun openInputStream(treeUri: Uri, dirPath: String, fileName: String): java.io.InputStream? {
+        val uri = findByPath(treeUri, dirPath, fileName) ?: return null
+        return runCatching { resolver.openInputStream(uri) }.getOrNull()
+    }
+
+    fun size(treeUri: Uri, dirPath: String, fileName: String): Long? {
+        val uri = findByPath(treeUri, dirPath, fileName) ?: return null
+        return runCatching { DocumentFile.fromSingleUri(context, uri)?.length() }.getOrNull()
+    }
+
+    fun sha256(treeUri: Uri, dirPath: String, fileName: String): String? {
+        val uri = findByPath(treeUri, dirPath, fileName) ?: return null
+        return readSha256(uri)
+    }
+
     // ---- verification ----------------------------------------------------
 
     data class VerifyOutcome(val fileName: String, val ok: Boolean, val detail: String)

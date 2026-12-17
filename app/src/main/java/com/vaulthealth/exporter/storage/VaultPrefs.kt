@@ -42,6 +42,13 @@ data class VaultPrefsState(
     val lastRouteCount: Int?,
     val lastWatchAt: String?,
     val lastWatchMessage: String?,
+    val syncEnabled: Boolean,
+    val syncUrl: String?,
+    val syncToken: String?,
+    val uploadedFiles: Set<String>,
+    val lastUploadAt: String?,
+    val lastUploadMessage: String?,
+    val lastUploadOk: Boolean,
     val pendingRoutes: List<PendingRouteConsent>,
     val lastMessage: String?,
 )
@@ -71,6 +78,13 @@ class VaultPrefs(private val context: Context) {
         val LAST_ROUTE_COUNT = intPreferencesKey("last_route_count")
         val LAST_WATCH_AT = stringPreferencesKey("last_watch_at")
         val LAST_WATCH_MESSAGE = stringPreferencesKey("last_watch_message")
+        val SYNC_ENABLED = booleanPreferencesKey("server_sync_enabled")
+        val SYNC_URL = stringPreferencesKey("server_sync_url")
+        val SYNC_TOKEN = stringPreferencesKey("server_sync_token")
+        val UPLOADED_FILES = stringSetPreferencesKey("uploaded_files")
+        val LAST_UPLOAD_AT = stringPreferencesKey("last_upload_at")
+        val LAST_UPLOAD_MESSAGE = stringPreferencesKey("last_upload_message")
+        val LAST_UPLOAD_OK = booleanPreferencesKey("last_upload_ok")
         val PENDING_ROUTES = stringPreferencesKey("pending_route_consent")
         val LAST_MESSAGE = stringPreferencesKey("last_message")
     }
@@ -97,6 +111,13 @@ class VaultPrefs(private val context: Context) {
             lastRouteCount = prefs[Keys.LAST_ROUTE_COUNT],
             lastWatchAt = prefs[Keys.LAST_WATCH_AT],
             lastWatchMessage = prefs[Keys.LAST_WATCH_MESSAGE],
+            syncEnabled = prefs[Keys.SYNC_ENABLED] ?: false,
+            syncUrl = prefs[Keys.SYNC_URL],
+            syncToken = prefs[Keys.SYNC_TOKEN],
+            uploadedFiles = prefs[Keys.UPLOADED_FILES] ?: emptySet(),
+            lastUploadAt = prefs[Keys.LAST_UPLOAD_AT],
+            lastUploadMessage = prefs[Keys.LAST_UPLOAD_MESSAGE],
+            lastUploadOk = prefs[Keys.LAST_UPLOAD_OK] ?: false,
             pendingRoutes = prefs[Keys.PENDING_ROUTES]?.let(::decodeRoutes) ?: emptyList(),
             lastMessage = prefs[Keys.LAST_MESSAGE],
         )
@@ -148,6 +169,28 @@ class VaultPrefs(private val context: Context) {
     suspend fun recordWatchCheck(at: String, message: String) = context.dataStore.edit {
         it[Keys.LAST_WATCH_AT] = at
         it[Keys.LAST_WATCH_MESSAGE] = message
+    }
+
+    suspend fun setSyncEnabled(enabled: Boolean) =
+        context.dataStore.edit { it[Keys.SYNC_ENABLED] = enabled }
+
+    suspend fun setSyncUrl(url: String?) = context.dataStore.edit { prefs ->
+        if (url.isNullOrBlank()) prefs.remove(Keys.SYNC_URL) else prefs[Keys.SYNC_URL] = url.trim()
+    }
+
+    suspend fun setSyncToken(token: String?) = context.dataStore.edit { prefs ->
+        if (token.isNullOrBlank()) prefs.remove(Keys.SYNC_TOKEN) else prefs[Keys.SYNC_TOKEN] = token.trim()
+    }
+
+    suspend fun markUploaded(key: String) = context.dataStore.edit { prefs ->
+        val current = prefs[Keys.UPLOADED_FILES] ?: emptySet()
+        prefs[Keys.UPLOADED_FILES] = current + key
+    }
+
+    suspend fun setLastUploadResult(at: String, message: String, ok: Boolean) = context.dataStore.edit {
+        it[Keys.LAST_UPLOAD_AT] = at
+        it[Keys.LAST_UPLOAD_MESSAGE] = message
+        it[Keys.LAST_UPLOAD_OK] = ok
     }
 
     suspend fun setLastMessage(message: String) =

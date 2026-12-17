@@ -3,13 +3,14 @@
     xmlns:tools="http://schemas.android.com/tools">
 
     <!--
-      Deliberately NO android.permission.INTERNET.
-      This app must be verifiably offline: no accounts, no cloud, no analytics, no ads.
+      Optional direct upload talks only to the user-configured self-hosted health-vault URL.
+      No cloud, analytics, ads or third-party servers are involved.
     -->
+    <uses-permission android:name="android.permission.INTERNET" />
 
     <!--
-      androidx.work merges ACCESS_NETWORK_STATE in transitively. We never use network
-      constraints, and this app must advertise zero network permissions, so strip it.
+      androidx.work merges ACCESS_NETWORK_STATE in transitively. We do not use network
+      constraints, so strip it to keep permissions minimal.
     -->
     <uses-permission
         android:name="android.permission.ACCESS_NETWORK_STATE"

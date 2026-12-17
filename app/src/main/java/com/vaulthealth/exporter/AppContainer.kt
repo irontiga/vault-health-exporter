@@ -8,6 +8,7 @@ import com.vaulthealth.exporter.hc.HealthConnectGateway
 import com.vaulthealth.exporter.storage.VaultPrefs
 import com.vaulthealth.exporter.storage.VaultWriter
 import com.vaulthealth.exporter.storage.db.VaultDatabase
+import com.vaulthealth.exporter.sync.VaultUploader
 
 /** Minimal manual DI. Everything is app-scoped and private. */
 class AppContainer(context: Context) {
@@ -21,4 +22,5 @@ class AppContainer(context: Context) {
     val summaries = SummaryEngine(gateway, writer, prefs)
     val snapshotEngine = SnapshotEngine(gateway, prefs, writer, history, summaries)
     val deltaEngine = DeltaEngine(gateway, prefs, writer, history, summaries)
+    val uploader = VaultUploader(appContext, prefs, writer)
 }

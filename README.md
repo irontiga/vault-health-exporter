@@ -1,9 +1,11 @@
 # Vault Health Exporter
 
-A small, self-owned Android app that exports **Health Connect** data into a folder you choose —
+A small, self-owned Android app that exports **Health Connect** data into a folder you choose
+(and can optionally push those files directly to your own self-hosted server over HTTPS) —
 typically inside a Syncthing-synced Obsidian vault.
 
-Completely local: **no account, no cloud, no analytics, no ads, and no `INTERNET` permission.**
+Local-first: **no account, no cloud, no analytics, no ads.** Local export needs no network;
+optional Server sync sends files only to your own self-hosted HTTPS endpoint.
 
 ```
 Health Connect ──► Vault Health Exporter ──► <your folder>/snapshots/*.ndjson
@@ -36,15 +38,15 @@ Health Connect ──► Vault Health Exporter ──► <your folder>/snapshots
 - **All record types** — every Health Connect record type (41 today) is exported. Types without a
   hand-written mapping go through a generic reflective mapper, so newly added types still export.
 - **GPS routes** — opt-in; the foreground watcher collects routes for new exercise sessions once route access is granted, and the first snapshot/import prompts for route consent. WorkManager background runs remain route-free; see [Exercise routes](#exercise-routes-gps).
+- **Optional server sync** — push NDJSON snapshot/delta files directly to a self-hosted HTTPS endpoint (token auth, checksum verified, resumable on next sync) while keeping local files for Syncthing backup.
 
 ---
 
 ## Privacy
 
-- **No `INTERNET` permission, no `ACCESS_NETWORK_STATE`.** Verifiable in the shipped APK:
-  ```bash
-  apkanalyzer manifest permissions app-release.apk
-  ```
+- Local export works with no network access. Optional **Server sync** uses the `INTERNET`
+  permission and only talks to the user-configured self-hosted URL (with a token); there are
+  no accounts, cloud, analytics or ads. `ACCESS_NETWORK_STATE` is stripped.
 - Backups are disabled (`allowBackup=false`). Only configuration, export history and change
   tokens are stored, privately, on-device.
 
@@ -70,6 +72,13 @@ adb install -r app-release.apk
 3. Tap **30d** / **90d** / **365d** / **All time** (or enter a custom range) for the historical
    snapshot.
 4. Tap **Export now** for a manual delta, and pick **Daily**/**Weekly** for scheduled export.
+5. Optional direct sync: in **Server sync** turn it **On**, enter your self-hosted receiver URL
+   and upload token, then **Save & sync now**. Each snapshot/delta/route export uploads
+   automatically afterwards; local files are still written for Syncthing/backup. Stray conflict
+   copies without a `.sha256` sidecar are ignored, and the receiver skips files whose SHA-256
+   already matches. The receiver protocol is `GET/PUT /api/v1/file/<snapshots|deltas>/<name>`
+   with `X-Vault-Token` and `X-Sha256` headers (an Android-compatible receiver is included in
+   `johans-setup/fitness/health-connect-gate/vault_health_import.py`).
 
 ---
 
@@ -203,7 +212,8 @@ All deterministic logic lives in `:core` so it is unit-tested on the JVM.
 - `READ_EXERCISE_ROUTES` (bulk route access) is newer than connect-client 1.1.0, so the app
   cannot request it through the library's permission contract; route import still works when
   Health Connect already shares routes.
-- No cloud sync, accounts, dashboards, or NAS-side importer — deliberately out of scope.
+- No cloud sync, accounts or hosted dashboard; the optional server receiver is a separate
+  self-hosted component.
 
 ---
 

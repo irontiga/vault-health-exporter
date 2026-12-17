@@ -68,6 +68,13 @@ data class UiState(
     val lastRouteCount: Int? = null,
     val lastWatchAt: String? = null,
     val lastWatchMessage: String? = null,
+    val syncEnabled: Boolean = false,
+    val syncUrl: String = "",
+    val syncToken: String = "",
+    val lastUploadAt: String? = null,
+    val lastUploadMessage: String? = null,
+    val lastUploadOk: Boolean = false,
+    val syncing: Boolean = false,
     val pendingRoutes: List<PendingRouteConsent> = emptyList(),
     val routeImportSessionId: String? = null,
     val history: List<ExportRecordEntity> = emptyList(),
@@ -87,6 +94,7 @@ private data class LocalState(
     val availability: SdkAvailability,
     val granted: Set<String>,
     val flags: Flags,
+    val syncing: Boolean,
 )
 
 class MainViewModel(
@@ -102,6 +110,7 @@ class MainViewModel(
     private val activityRecognition = MutableStateFlow(false)
     private val vaultWritable = MutableStateFlow(false)
     private val routeImportSessionId = MutableStateFlow<String?>(null)
+    private val syncing = MutableStateFlow(false)
 
     private val flags = combine(activityRecognition, vaultWritable, routeImportSessionId) {
             activity, writable, routeSession ->
@@ -110,7 +119,9 @@ class MainViewModel(
 
     private val local = combine(status, busy, availability, granted, flags) {
             statusText, isBusy, sdk, grants, flagState ->
-        LocalState(statusText, isBusy, sdk, grants, flagState)
+        LocalState(statusText, isBusy, sdk, grants, flagState, false)
+    }.combine(syncing) { base, isSyncing ->
+        base.copy(syncing = isSyncing)
     }
 
     val state: StateFlow<UiState> = combine(container.prefs.state, container.history.observeAll(), local) {
@@ -305,6 +316,48 @@ class MainViewModel(
     private fun allTypeNames(): Set<String> =
         HealthPermissions.recordKClasses.map { it.first.wireName }.toSet()
 
+    fun saveSyncConfig(url: String, token: String) {
+        viewModelScope.launch {
+            container.prefs.setSyncUrl(url)
+            container.prefs.setSyncToken(token)
+            status.value = "Server sync settings saved"
+        }
+    }
+
+    fun setSyncEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            container.prefs.setSyncEnabled(enabled)
+            status.value = if (enabled) "Server sync on" else "Server sync off"
+        }
+    }
+
+    fun saveSyncAndSync(url: String, token: String) {
+        viewModelScope.launch {
+            container.prefs.setSyncUrl(url)
+            container.prefs.setSyncToken(token)
+            val result = runUpload()
+            status.value = result?.message ?: "Set server URL and token first"
+        }
+    }
+
+    fun syncNow() {
+        viewModelScope.launch {
+            val result = runUpload()
+            status.value = result?.message ?: "Server sync is off"
+        }
+    }
+
+    private suspend fun runUpload(): com.vaulthealth.exporter.sync.VaultUploader.Result? {
+        val prefs = container.prefs.snapshot()
+        if (!prefs.syncEnabled) return null
+        syncing.value = true
+        return try {
+            withContext(Dispatchers.IO) { container.uploader.syncPending() }
+        } finally {
+            syncing.value = false
+        }
+    }
+
     fun setCadence(cadence: ScheduleCadence) {        viewModelScope.launch {
             container.prefs.setCadence(cadence)
             WorkScheduler.apply(app, cadence)
@@ -340,6 +393,7 @@ class MainViewModel(
                     ) { progress -> status.value = progress }
                 }
                 status.value = result.message + checksumNote(result.outcomes)
+                runUpload()
             } catch (t: Throwable) {
                 status.value = "Snapshot failed: ${describeError(t)}"
             } finally {
@@ -370,6 +424,7 @@ class MainViewModel(
                     is DeltaRun.NeedsSnapshot -> run.prompt
                     is DeltaRun.Failed -> "Export failed: ${run.reason}"
                 }
+                if (run is DeltaRun.Completed) runUpload()
             } catch (t: Throwable) {
                 status.value = "Export failed: ${describeError(t)}"
             } finally {
@@ -409,6 +464,7 @@ class MainViewModel(
                     is DeltaRun.Completed -> {
                         container.prefs.setPendingRoutes(emptyList())
                         status.value = "${withRoutes.size} routes exported (${run.fileName})"
+                        runUpload()
                     }
 
                     DeltaRun.NoChanges -> status.value = "Routes unchanged; nothing written"
@@ -486,6 +542,13 @@ class MainViewModel(
             lastRouteCount = prefs.lastRouteCount ?: latestRoute?.recordCount,
             lastWatchAt = prefs.lastWatchAt,
             lastWatchMessage = prefs.lastWatchMessage,
+            syncEnabled = prefs.syncEnabled,
+            syncUrl = prefs.syncUrl ?: "",
+            syncToken = prefs.syncToken ?: "",
+            lastUploadAt = prefs.lastUploadAt,
+            lastUploadMessage = prefs.lastUploadMessage,
+            lastUploadOk = prefs.lastUploadOk,
+            syncing = mine.syncing,
             pendingRoutes = prefs.pendingRoutes,
             routeImportSessionId = mine.flags.routeImportSessionId,
             history = history.take(10),

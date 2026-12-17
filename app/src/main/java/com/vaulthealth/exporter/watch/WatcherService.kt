@@ -67,6 +67,12 @@ class WatcherService : Service() {
                     val message = describe(result)
                     updateNotification(message)
                     runCatching { container.prefs.recordWatchCheck(java.time.Instant.now().toString(), message) }
+                    if (prefs.syncEnabled) {
+                        val uploaded = runCatching { container.uploader.syncPending() }.getOrNull()
+                        if (uploaded != null && uploaded.uploaded > 0) {
+                            updateNotification("Synced ${uploaded.uploaded} file(s) to server")
+                        }
+                    }
                 } else {
                     updateNotification(getString(R.string.watcher_no_folder))
                 }

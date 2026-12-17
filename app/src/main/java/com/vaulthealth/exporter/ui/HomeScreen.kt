@@ -31,6 +31,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -64,6 +65,9 @@ fun HomeScreen(
     onSetWatcher: (Int) -> Unit,
     onSetSummaries: (Boolean) -> Unit,
     onSetRoutes: (Boolean) -> Unit,
+    onSetSyncEnabled: (Boolean) -> Unit,
+    onSaveSyncAndSync: (String, String) -> Unit,
+    onSyncNow: () -> Unit,
     onToggleType: (String) -> Unit,
     onAllTypes: () -> Unit,
     onNoTypes: () -> Unit,
@@ -202,6 +206,57 @@ fun HomeScreen(
             }
         }
 
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Server sync (optional)", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    "Push exports directly to your TrueNAS server for immediate import. Local files are still saved for Syncthing.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    CadenceChip("On", state.syncEnabled) { onSetSyncEnabled(true) }
+                    CadenceChip("Off", !state.syncEnabled) { onSetSyncEnabled(false) }
+                }
+                var syncUrl by remember(state.syncUrl) { mutableStateOf(state.syncUrl) }
+                var syncToken by remember(state.syncToken) { mutableStateOf(state.syncToken) }
+                OutlinedTextField(
+                    value = syncUrl,
+                    onValueChange = { syncUrl = it },
+                    label = { Text("Server URL") },
+                    placeholder = { Text("https://truenas-scale.springbok-quail.ts.net:9445") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = syncToken,
+                    onValueChange = { syncToken = it },
+                    label = { Text("Upload token") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = { onSaveSyncAndSync(syncUrl, syncToken) },
+                        enabled = !state.syncing,
+                    ) {
+                        Text(if (state.syncing) "Syncing…" else "Save & sync now")
+                    }
+                    OutlinedButton(onClick = onSyncNow, enabled = !state.syncing) {
+                        Text("Sync now")
+                    }
+                }
+                if (state.lastUploadAt != null) {
+                    Text(
+                        "Last server sync: ${friendlyTime(state.lastUploadAt)} · ${state.lastUploadMessage ?: ""}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (state.lastUploadOk) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+        }
+
         if (showTypes) {
             TypesDialog(
                 allTypes = state.allTypes,
@@ -307,6 +362,16 @@ private fun StatusCard(state: UiState, view: StatusView) {
                 } ?: "No route export yet",
                 content,
             )
+            StatusLine(
+                "Server sync",
+                when {
+                    !state.syncEnabled -> "Off — local files only"
+                    state.syncing -> "Uploading to server…"
+                    state.lastUploadAt != null -> friendlyTime(state.lastUploadAt) + " · " + (state.lastUploadMessage ?: "")
+                    else -> "On — no upload yet"
+                },
+                content,
+            )
         }
     }
 }
@@ -325,6 +390,7 @@ private fun statusView(state: UiState): StatusView {
     val manualFailed = state.status.contains("failed", ignoreCase = true)
     return when {
         state.busy -> StatusView("Exporting…", state.status.ifBlank { "Reading Health Connect and writing files…" }, Tone.INFO)
+        state.syncing -> StatusView("Syncing to server…", "Uploading export files to your TrueNAS server.", Tone.INFO)
         state.availability != SdkAvailability.AVAILABLE -> StatusView(
             "Health Connect unavailable",
             if (state.availability == SdkAvailability.UPDATE_REQUIRED) "Update Health Connect on the phone first." else "This device does not support Health Connect.",

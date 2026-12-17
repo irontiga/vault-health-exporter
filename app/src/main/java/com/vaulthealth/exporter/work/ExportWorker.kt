@@ -26,11 +26,13 @@ class ExportWorker(
         val uri = state.treeUri?.let(Uri::parse) ?: return Result.success()
         val zone = ZoneId.systemDefault()
 
-        return when (
-            val run = withContext(Dispatchers.IO) {
-                container.deltaEngine.run(uri, zone, allowRoutes = false)
-            }
-        ) {
+        val run = withContext(Dispatchers.IO) {
+            container.deltaEngine.run(uri, zone, allowRoutes = false)
+        }
+        if (state.syncEnabled && (run is DeltaRun.Completed || run == DeltaRun.NoChanges)) {
+            withContext(Dispatchers.IO) { runCatching { container.uploader.syncPending() } }
+        }
+        return when (run) {
             is DeltaRun.Completed, DeltaRun.NoChanges -> Result.success()
 
             is DeltaRun.NeedsSnapshot -> {
