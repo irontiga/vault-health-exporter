@@ -138,7 +138,7 @@ class MainViewModel(
             ) == PackageManager.PERMISSION_GRANTED
 
             val client = container.gateway.clientOrNull()
-            granted.value = if (client == null) {
+            val healthGrants = if (client == null) {
                 emptySet()
             } else {
                 try {
@@ -147,6 +147,12 @@ class MainViewModel(
                     emptySet()
                 }
             }
+            // READ_EXERCISE_ROUTES is newer than connect-client 1.1.0 and may not be reported by
+            // permissionController, so check the platform permission directly as well.
+            val routeGrant = if (ContextCompat.checkSelfPermission(app, HealthPermissions.READ_EXERCISE_ROUTES) ==
+                PackageManager.PERMISSION_GRANTED
+            ) setOf(HealthPermissions.READ_EXERCISE_ROUTES) else emptySet()
+            granted.value = healthGrants + routeGrant
 
             val raw = container.prefs.snapshot().treeUri
             vaultWritable.value = raw != null && withContext(Dispatchers.IO) {
@@ -161,7 +167,7 @@ class MainViewModel(
                     val end = Instant.now()
                     val start = end.minus(365, ChronoUnit.DAYS)
                     container.gateway.readAll(ExerciseSessionRecord::class, start, end)
-                        .mapNotNull { RecordMapper.map(it, allowRoutes = false) }
+                        .mapNotNull { RecordMapper.map(it, allowRoutes = true) }
                         .firstOrNull { it.route?.state == RouteState.CONSENT_REQUIRED }
                         ?.id
                 }.getOrNull()

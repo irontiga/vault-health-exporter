@@ -92,22 +92,33 @@ class HealthConnectGateway(private val context: Context) {
     suspend fun collectChanges(token: String): ChangesOutcome {
         return try {
             val client = requireClient()
-            val upserts = ArrayList<Record>()
-            val deletions = ArrayList<String>()
+            // Keep the final state per record id in change order. Health Connect/apps can emit
+            // an upsert and a delete for the same id while a source rewrites a record; emitting
+            // both in a delta would leave the result dependent on upsert/delete ordering.
+            val upserts = LinkedHashMap<String, Record>()
+            val deletions = LinkedHashSet<String>()
             var cursor = token
             while (true) {
                 val response = client.getChanges(cursor)
                 if (response.changesTokenExpired) return ChangesOutcome.TokenExpired
                 response.changes.forEach { change ->
                     when (change) {
-                        is UpsertionChange -> upserts.add(change.record)
-                        is DeletionChange -> deletions.add(change.recordId)
+                        is UpsertionChange -> {
+                            val id = change.record.metadata.id
+                            deletions.remove(id)
+                            upserts.remove(id)
+                            upserts[id] = change.record
+                        }
+                        is DeletionChange -> {
+                            upserts.remove(change.recordId)
+                            deletions.add(change.recordId)
+                        }
                     }
                 }
                 cursor = response.nextChangesToken
                 if (!response.hasMore) break
             }
-            ChangesOutcome.Ok(upserts, deletions, cursor)
+            ChangesOutcome.Ok(upserts.values.toList(), deletions.toList(), cursor)
         } catch (t: Throwable) {
             ChangesOutcome.Failed(t.message ?: t::class.java.simpleName)
         }

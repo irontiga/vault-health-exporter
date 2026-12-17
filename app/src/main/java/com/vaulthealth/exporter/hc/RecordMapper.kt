@@ -184,6 +184,7 @@ object RecordMapper {
             ),
         )
         record.title?.let { put(SummaryAggregator.KEY_TITLE, JsonPrimitive(it)) }
+        record.notes?.let { put("notes", JsonPrimitive(it)) }
     }
 
     private fun interval(
