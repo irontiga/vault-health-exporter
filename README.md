@@ -18,6 +18,19 @@ Health Connect ──► Vault Health Exporter ──► <your folder>/snapshots
 
 ---
 
+## Experimental in 0.2.1 · Help test per-workout GPS
+
+Can you try this on a phone with **Health Connect from Google Play**, especially Android 9–13? Reports from devices with built-in Health Connect are welcome too. [Share a test result](https://github.com/irontiga/vault-health-exporter/issues/new) or [open a pull request](https://github.com/irontiga/vault-health-exporter/compare). We'd particularly like help with provider differences, consent cancellation, rotation and device tests.
+
+1. Use a workout whose source saved GPS to Health Connect. Choose a private folder, allow exercise reads and enable **Settings → Export options → GPS routes**. Include **ExerciseSession** in Record types. Leave server sync off for a local-only test.
+2. Under **Individual routes · Experimental**, tap **Choose workout**. Only sessions from the last year that Health Connect reports as needing consent can appear. History permissions and provider limits can shorten this window.
+3. Choose by time and source, tap **Request this route**, then cancel. There should be no new route file. Open the picker again, select that workout and approve sharing. The system may offer ongoing access. The individual action exports only the chosen workout.
+4. Check **Activity → Local files** for a GPS routes entry. The app saves a route patch with the original workout ID, timestamps and points. Server sync, if on, also sends it to your receiver. Already readable routes have a separate bulk action. A repeated identical route patch should be skipped.
+
+Tell us the Android version, Health Connect provider and version, source app, what you tapped, what the consent screen offered, and whether the export succeeded. **Keep location and health data private.** Don't attach exports, maps, workout IDs, private URLs, tokens or unredacted screenshots. Use synthetic fixtures for PRs.
+
+This is an experimental foreground flow. Provider support and prompt options vary. It cannot recover missing GPS, increase sampling frequency or automatically grant access. Heart rate stays at the timestamps provided by Health Connect. See [Android’s route consent contract](https://developer.android.com/reference/kotlin/androidx/health/connect/client/contracts/ExerciseRouteRequestContract).
+
 ## What's new in 0.2.0
 
 - **Overview** shows the last local export, counts by record type, the latest upload, and the most recent scan. A scan can find no new files. It never changes the last upload time.
@@ -205,9 +218,7 @@ Run `:core:test` for the JVM suite and follow [the receiver guide](receiver/READ
 ## Known limitations
 
 - Route/GPS availability depends entirely on what source apps write into Health Connect.
-- `READ_EXERCISE_ROUTES` (bulk route access) is newer than connect-client 1.1.0, so the app
-  cannot request it through the library's permission contract; route import still works when
-  Health Connect already shares routes.
+- Individual GPS consent requires a compatible Health Connect provider. Test on your device before depending on this experimental flow for a workout.
 - There is no managed cloud account or hosted dashboard. You control the optional receiver and its retention policy.
 
 ---

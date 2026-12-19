@@ -53,6 +53,7 @@ fun HomeScreen(
     onRequestBackground: () -> Unit,
     onOpenHealthConnect: () -> Unit,
     onGrantRoute: (String) -> Unit,
+    onExportReadableRoutes: () -> Unit,
     onSnapshotPreset: (Int) -> Unit,
     onSnapshotAllTime: () -> Unit,
     onSnapshotCustom: (LocalDate, LocalDate) -> Unit,
@@ -70,6 +71,7 @@ fun HomeScreen(
     onRefresh: () -> Unit,
 ) {
     var page by rememberSaveable { mutableStateOf(0) }
+    var showWorkouts by rememberSaveable { mutableStateOf(false) }
     var showTypes by rememberSaveable { mutableStateOf(false) }
     val idle = !state.busy && !state.syncing
     val available = state.availability == SdkAvailability.AVAILABLE
@@ -135,12 +137,10 @@ fun HomeScreen(
                         Small("Schedule  ·  ${cadenceLabel(state.cadence)}")
                         if (!state.syncEnabled) Small("Server sync is off. Files stay in your chosen folder.")
                     }
-                    if (state.routesEnabled && state.routeImportSessionId != null) {
-                        Panel("GPS routes waiting") {
-                            Small("Grant route access to export available workout routes from the last year.")
-                            OutlinedButton({ onGrantRoute(state.routeImportSessionId) }, enabled = idle) {
-                                Text(if (state.routesGranted) "Export routes" else "Grant & export")
-                            }
+                    if (state.pendingRoutes.isNotEmpty()) {
+                        Panel("GPS requests · Experimental") {
+                            Small("${state.pendingRoutes.size} workouts need individual approval. Choose one to request its route.")
+                            OutlinedButton({ showWorkouts = true }, enabled = ready && idle) { Text("Choose workout") }
                         }
                     }
                 }
@@ -197,15 +197,29 @@ fun HomeScreen(
                         Toggle("Daily summaries", state.summariesEnabled, idle, onSetSummaries)
                         Toggle("GPS routes", state.routesEnabled, idle, onSetRoutes)
                         if (state.routesEnabled) {
-                            Small(if (state.routesGranted) "Route access allowed" else "GPS requires separate access.")
-                            OutlinedButton({ onGrantRoute(state.routeImportSessionId.orEmpty()) }, enabled = ready && idle) {
-                                Text(if (state.routesGranted) "Export past year of routes" else "Grant & export routes")
+                            val selected = state.selectedTypes.isEmpty() || "ExerciseSession" in state.selectedTypes
+                            if (!selected) Small("Select ExerciseSession in Record types to export routes.")
+                            Text("Individual routes · Experimental", fontWeight = FontWeight.SemiBold)
+                            Small("Only workouts needing permission from the last year are listed. Refresh under Folder & access after a workout.")
+                            OutlinedButton({ showWorkouts = true }, enabled = selected && ready && idle) {
+                                Text("Choose workout (${state.pendingRoutes.size})")
+                            }
+                            HorizontalDivider()
+                            Small("For already accessible GPS data, export all readable routes from the last year. Manage ongoing access in Health Connect.")
+                            OutlinedButton(onExportReadableRoutes, enabled = selected && ready && idle) {
+                                Text("Export readable routes")
                             }
                         }
                     }
                     SyncSettings(state, onSetSyncEnabled, onSaveSyncAndSync, onSyncNow)
                 }
             }
+        }
+    }
+    if (showWorkouts && state.routesEnabled) {
+        WorkoutPicker(state, onDismiss = { showWorkouts = false }) { id ->
+            showWorkouts = false
+            onGrantRoute(id)
         }
     }
     if (showTypes) TypesDialog(state.allTypes, state.selectedTypes, onToggleType, onAllTypes) { showTypes = false }
@@ -353,4 +367,37 @@ private fun TypesDialog(
             }
         }
     }
+}
+
+@Composable
+private fun WorkoutPicker(state: UiState, onDismiss: () -> Unit, choose: (String) -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Choose a workout") },
+        text = {
+            LazyColumn(Modifier.heightIn(max = 440.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                item {
+                    Small("Experimental · Share one GPS route with Vault Health Exporter. Health Connect may also offer ongoing access.")
+                    if (state.syncEnabled) {
+                        Small("Server sync is on. The saved route, including precise location, will be sent to your configured receiver.")
+                    } else {
+                        Small("GPS points are saved in your export folder and can be uploaded if you enable sync later.")
+                    }
+                }
+                if (state.pendingRoutes.isEmpty()) {
+                    item { Text("No workouts awaiting consent. Check exercise access, try refreshing or export already readable routes.") }
+                }
+                items(state.pendingRoutes, key = { it.sessionId }) { workout ->
+                    HorizontalDivider()
+                    Text(friendlyTime(workout.startTime), fontWeight = FontWeight.Bold)
+                    Small(workout.title)
+                    OutlinedButton({ choose(workout.sessionId) }, Modifier.fillMaxWidth(),
+                        enabled = !state.busy && !state.syncing && state.vaultWritable) {
+                        Text("Request this route")
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onDismiss) { Text("Close") } },
+    )
 }

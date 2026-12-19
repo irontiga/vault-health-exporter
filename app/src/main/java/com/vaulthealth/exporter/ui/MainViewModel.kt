@@ -8,6 +8,9 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import androidx.core.content.ContextCompat
 import androidx.health.connect.client.records.ExerciseSessionRecord
+import androidx.health.connect.client.records.ExerciseRoute
+import androidx.health.connect.client.records.ExerciseRouteResult
+import com.vaulthealth.core.model.withConsentedRoute
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -81,7 +84,6 @@ data class UiState(
     val lastSent: Transfer? = null,
     val confirmed: Set<String> = emptySet(),
     val pendingRoutes: List<PendingRouteConsent> = emptyList(),
-    val routeImportSessionId: String? = null,
     val history: List<ExportRecordEntity> = emptyList(),
     val status: String = "",
     val busy: Boolean = false,
@@ -90,7 +92,7 @@ data class UiState(
 private data class Flags(
     val activityRecognition: Boolean,
     val vaultWritable: Boolean,
-    val routeImportSessionId: String?,
+    val candidates: List<PendingRouteConsent>,
 )
 
 private data class LocalState(
@@ -114,10 +116,11 @@ class MainViewModel(
     private val granted = MutableStateFlow<Set<String>>(emptySet())
     private val activityRecognition = MutableStateFlow(false)
     private val vaultWritable = MutableStateFlow(false)
-    private val routeImportSessionId = MutableStateFlow<String?>(null)
+    private val candidates = MutableStateFlow<List<PendingRouteConsent>>(emptyList())
+    private val completed = mutableSetOf<String>()
     private val syncing = container.uploader.active
 
-    private val flags = combine(activityRecognition, vaultWritable, routeImportSessionId) {
+    private val flags = combine(activityRecognition, vaultWritable, candidates) {
             activity, writable, routeSession ->
         Flags(activity, writable, routeSession)
     }
@@ -174,24 +177,42 @@ class MainViewModel(
                 container.writer.canWrite(Uri.parse(raw))
             }
 
-            // The consent dialog must be launched for a session that actually HAS a route,
-            // otherwise Health Connect returns null. Prefer any session reporting
-            // consent_required (meaning a route exists but is not yet readable).
-            routeImportSessionId.value = withContext(Dispatchers.IO) {
-                runCatching {
-                    val end = Instant.now()
-                    val start = end.minus(365, ChronoUnit.DAYS)
-                    container.gateway.readAll(ExerciseSessionRecord::class, start, end)
-                        .mapNotNull { RecordMapper.map(it, allowRoutes = true) }
-                        .firstOrNull { it.route?.state == RouteState.CONSENT_REQUIRED }
-                        ?.id
-                }.getOrNull()
-            }
+            refreshRoutes()
         }
     }
 
+    private suspend fun refreshRoutes() {
+        val settings = container.prefs.snapshot()
+        if (!settings.routesEnabled || !exerciseSelected(settings)) {
+            candidates.value = emptyList()
+            return
+        }
+        val found = withContext(Dispatchers.IO) {
+            runCatching {
+                val end = Instant.now()
+                container.gateway.readAll(ExerciseSessionRecord::class, end.minus(365, ChronoUnit.DAYS), end)
+                    .filter { it.exerciseRouteResult is ExerciseRouteResult.ConsentRequired }
+                    .sortedByDescending { it.startTime }
+                    .map {
+                        val label = it.title?.takeIf(String::isNotBlank)
+                            ?: ExerciseSessionRecord.EXERCISE_TYPE_INT_TO_STRING_MAP[it.exerciseType]
+                            ?: "Workout"
+                        PendingRouteConsent(it.metadata.id, "$label · ${it.metadata.dataOrigin.packageName}", it.startTime.toString())
+                    }
+            }.getOrNull()
+        }
+        if (found == null && settings.treeUri != null) {
+            status.value = "Could not check GPS routes. Check exercise access and refresh."
+        }
+        candidates.value = found.orEmpty().filterNot { it.sessionId in completed }
+    }
+
+    private fun exerciseSelected(prefs: VaultPrefsState) =
+        prefs.selectedTypes.isEmpty() || "ExerciseSession" in prefs.selectedTypes
+
     fun onFolderSelected(uri: Uri) {
         viewModelScope.launch {
+            completed.clear()
             container.prefs.setVaultUri(uri.toString())
             val failures = withContext(Dispatchers.IO) {
                 container.writer.ensureDirectories(
@@ -282,6 +303,7 @@ class MainViewModel(
     fun setRoutes(enabled: Boolean) {
         viewModelScope.launch {
             container.prefs.setRoutesEnabled(enabled)
+            refreshRoutes()
             status.value = if (enabled) "GPS routes on" else "GPS routes off"
         }
     }
@@ -311,6 +333,7 @@ class MainViewModel(
         // A change token is scoped to the record types it was created for.
         container.prefs.setChangeToken(null)
         container.prefs.setTokenError(com.vaulthealth.core.token.TokenErrorKind.NONE)
+        refreshRoutes()
         status.value = if (normalized.isEmpty()) {
             "Exporting all types. Run a snapshot to reseed the change token."
         } else {
@@ -449,7 +472,7 @@ class MainViewModel(
                         }
                 }
                 if (withRoutes.isEmpty()) {
-                    status.value = "No route data is stored in Health Connect"
+                    status.value = "No readable routes. Check individual GPS requests or Health Connect access."
                     return@launch
                 }
                 val run = withContext(Dispatchers.IO) {
@@ -457,7 +480,7 @@ class MainViewModel(
                 }
                 when (run) {
                     is DeltaRun.Completed -> {
-                        container.prefs.setPendingRoutes(emptyList())
+                        refreshRoutes()
                         status.value = "${withRoutes.size} routes exported (${run.fileName})"
                         runUpload()
                     }
@@ -473,9 +496,47 @@ class MainViewModel(
         }
     }
 
-    fun onRoutePermissionDenied() {
-        status.value = "Route access not granted. Enable it in Health Connect → App permissions → " +
-            "Vault Health Exporter."
+    fun onRouteDialogUnavailable() {
+        status.value = "Route sharing unavailable. Update Health Connect or check exercise access."
+    }
+
+    fun onRouteResult(id: String?, route: ExerciseRoute?) {
+        if (id == null || route == null || route.route.isEmpty()) {
+            status.value = "No GPS route shared. Nothing was exported."
+            return
+        }
+        viewModelScope.launch {
+            val settings = container.prefs.snapshot()
+            val uri = vaultUriOrReport() ?: return@launch
+            if (!settings.routesEnabled || !exerciseSelected(settings)) {
+                status.value = "Enable GPS and exercise sessions before exporting a route."
+                return@launch
+            }
+            busy.value = true
+            try {
+                val run = withContext(Dispatchers.IO) {
+                    val session = container.gateway.readOne(ExerciseSessionRecord::class, id)
+                    val record = session?.let { RecordMapper.map(it, allowRoutes = false) }
+                        ?.withConsentedRoute(id, RecordMapper.routeFromConsent(route))
+                        ?: return@withContext DeltaRun.Failed("Could not match the shared route to the selected workout")
+                    container.deltaEngine.writeRoutePatch(uri, listOf(record))
+                }
+                if (run is DeltaRun.Completed || run == DeltaRun.NoChanges) {
+                    completed.add(id)
+                    candidates.value = candidates.value.filterNot { it.sessionId == id }
+                    container.prefs.setPendingRoutes(settings.pendingRoutes.filterNot { it.sessionId == id })
+                    status.value = if (run is DeltaRun.Completed) "Saved one route · ${route.route.size} GPS points"
+                        else "That route is already saved"
+                    runUpload()
+                } else {
+                    status.value = (run as? DeltaRun.Failed)?.reason ?: "Route export failed"
+                }
+            } catch (e: Exception) {
+                status.value = "Route export failed: ${describeError(e)}"
+            } finally {
+                busy.value = false
+            }
+        }
     }
 
     /** Reads the folder directly from private storage rather than a possibly-uncollected flow. */
@@ -544,8 +605,7 @@ class MainViewModel(
             lastUploadMessage = prefs.lastUploadMessage,
             lastUploadOk = prefs.lastUploadOk,
             syncing = mine.syncing,
-            pendingRoutes = prefs.pendingRoutes,
-            routeImportSessionId = mine.flags.routeImportSessionId,
+            pendingRoutes = if (prefs.routesEnabled && exerciseSelected(prefs)) mine.flags.candidates else emptyList(),
             history = history,
             transfers = prefs.transfers,
             lastSent = prefs.lastSent,

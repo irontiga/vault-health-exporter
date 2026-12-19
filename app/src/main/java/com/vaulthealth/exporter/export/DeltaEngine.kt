@@ -170,10 +170,8 @@ class DeltaEngine(
     }
 
     /**
-     * Foreground-only route patch. Written after the user grants route access via
-     * [androidx.health.connect.client.contracts.ExerciseRouteRequestContract]. A single
-     * "Always allow" grant lets us export every session's route, so this takes a batch and
-     * writes one immutable file. Never called from background work.
+     * Foreground-only route patch for one explicitly shared exercise or a batch
+     * of routes that Health Connect already allows the app to read.
      */
     suspend fun writeRoutePatch(treeUri: Uri, records: List<HealthRecord>): DeltaRun {
         if (records.isEmpty()) return DeltaRun.NoChanges

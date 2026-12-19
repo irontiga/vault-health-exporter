@@ -3,6 +3,7 @@ package com.vaulthealth.exporter.hc
 import androidx.health.connect.client.records.ActiveCaloriesBurnedRecord
 import androidx.health.connect.client.records.CyclingPedalingCadenceRecord
 import androidx.health.connect.client.records.DistanceRecord
+import androidx.health.connect.client.records.ExerciseRoute
 import androidx.health.connect.client.records.ExerciseRouteResult
 import androidx.health.connect.client.records.ExerciseSessionRecord
 import androidx.health.connect.client.records.HeartRateRecord
@@ -226,22 +227,24 @@ object RecordMapper {
         values = values,
     )
 
+    fun routeFromConsent(route: ExerciseRoute): Route = Route(
+        state = RouteState.AVAILABLE,
+        points = route.route.map { location ->
+            RoutePoint(
+                t = location.time.toString(),
+                lat = location.latitude,
+                lon = location.longitude,
+                alt = location.altitude?.inMeters,
+            )
+        },
+    )
+
     private fun mapRoute(result: ExerciseRouteResult?, allowRoutes: Boolean): Route? = when (result) {
         null -> null
         is ExerciseRouteResult.ConsentRequired -> Route(RouteState.CONSENT_REQUIRED)
         is ExerciseRouteResult.NoData -> Route(RouteState.NO_DATA)
         is ExerciseRouteResult.Data -> if (allowRoutes) {
-            Route(
-                state = RouteState.AVAILABLE,
-                points = result.exerciseRoute.route.map { location ->
-                    RoutePoint(
-                        t = location.time.toString(),
-                        lat = location.latitude,
-                        lon = location.longitude,
-                        alt = location.altitude?.inMeters,
-                    )
-                },
-            )
+            routeFromConsent(result.exerciseRoute)
         } else {
             // Route exists but we are in the background: defer collection to a foreground grant.
             Route(RouteState.CONSENT_REQUIRED)

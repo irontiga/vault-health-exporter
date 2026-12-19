@@ -15,6 +15,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
 import androidx.health.connect.client.PermissionController
+import androidx.health.connect.client.contracts.ExerciseRouteRequestContract
 import com.vaulthealth.exporter.hc.HealthPermissions
 import com.vaulthealth.exporter.ui.HomeScreen
 import com.vaulthealth.exporter.ui.MainViewModel
@@ -61,18 +62,34 @@ class MainActivity : ComponentActivity() {
     private val notificationLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
-    /**
-     * GPS route access. connect-client 1.1.0 predates READ_EXERCISE_ROUTES, so requesting it
-     * through the Health Connect permission contract makes that screen flash and close. The
-     * platform declares it as a normal dangerous permission, so request it directly.
-     */
-    private val routePermissionLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            if (granted) viewModel.importAllRoutes() else viewModel.onRoutePermissionDenied()
+    // The contract returns coordinates, not the session ID. Preserve the original ID
+    // through recreation and never infer it from a refreshed list of workouts.
+    private var requestedSession: String? = null
+    private val routeLauncher = registerForActivityResult(ExerciseRouteRequestContract()) { route ->
+        val id = requestedSession
+        requestedSession = null
+        viewModel.onRouteResult(id, route)
+    }
+
+    private fun requestRoute(id: String) {
+        if (requestedSession != null || id.isBlank()) return
+        requestedSession = id
+        try {
+            routeLauncher.launch(id)
+        } catch (_: Exception) {
+            requestedSession = null
+            viewModel.onRouteDialogUnavailable()
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString("requested_route_session", requestedSession)
+        super.onSaveInstanceState(outState)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        requestedSession = savedInstanceState?.getString("requested_route_session")
         WorkScheduler.enqueueCatchUp(this)
 
         setContent {
@@ -98,17 +115,8 @@ class MainActivity : ComponentActivity() {
                         )
                     },
                     onOpenHealthConnect = { openHealthConnectSettings() },
-                    onGrantRoute = { _ ->
-                        if (viewModel.state.value.routesGranted) {
-                            viewModel.importAllRoutes()
-                        } else {
-                            runCatching {
-                                routePermissionLauncher.launch(HealthPermissions.READ_EXERCISE_ROUTES)
-                            }.onFailure {
-                                viewModel.onRoutePermissionDenied()
-                            }
-                        }
-                    },
+                    onGrantRoute = ::requestRoute,
+                    onExportReadableRoutes = viewModel::importAllRoutes,
                     onSnapshotPreset = { days ->
                         viewModel.runSnapshot(
                             java.time.LocalDate.now().minusDays(days - 1L),
