@@ -2,6 +2,8 @@ package com.vaulthealth.exporter.storage.db
 
 import android.content.Context
 import androidx.room.Dao
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.room.Database
 import androidx.room.Entity
 import androidx.room.Insert
@@ -26,6 +28,7 @@ data class ExportRecordEntity(
     val createdAt: String,
     val status: String,
     val contentId: String = "",
+    val typeCounts: String? = null,
 )
 
 @Dao
@@ -33,7 +36,7 @@ interface ExportHistoryDao {
     @Insert
     suspend fun insert(entity: ExportRecordEntity): Long
 
-    @Query("SELECT * FROM exports ORDER BY id DESC")
+    @Query("SELECT * FROM exports ORDER BY id DESC LIMIT 100")
     fun observeAll(): Flow<List<ExportRecordEntity>>
 
     @Query("SELECT * FROM exports ORDER BY id DESC LIMIT 1")
@@ -46,14 +49,19 @@ interface ExportHistoryDao {
     suspend fun findByContent(kind: String, contentId: String): ExportRecordEntity?
 }
 
-@Database(entities = [ExportRecordEntity::class], version = 2, exportSchema = false)
+@Database(entities = [ExportRecordEntity::class], version = 3, exportSchema = false)
 abstract class VaultDatabase : RoomDatabase() {
     abstract fun exports(): ExportHistoryDao
 
     companion object {
         fun build(context: Context): VaultDatabase =
             Room.databaseBuilder(context, VaultDatabase::class.java, "vault_health_exporter.db")
-                .fallbackToDestructiveMigration()
+                .addMigrations(object : Migration(2, 3) {
+                    override fun migrate(db: SupportSQLiteDatabase) {
+                        db.execSQL("ALTER TABLE exports ADD COLUMN typeCounts TEXT")
+                    }
+                })
+                .fallbackToDestructiveMigrationFrom(1)
                 .build()
     }
 }

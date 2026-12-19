@@ -6,8 +6,8 @@
     <string name="watcher_idle">No new data</string>
     <string name="watcher_no_folder">Select a vault folder</string>
     <string name="permissions_rationale">
-        Vault Health Exporter reads your Health Connect records and writes them, unchanged,
-        into a folder you choose inside your Syncthing-synced Obsidian vault. It has no
-        network permission, no account and no analytics.
+        Vault Health Exporter reads Health Connect data to save records, optional GPS routes and daily summaries
+        in your chosen folder. If you enable server sync, export files including any saved routes are also sent
+        to your HTTPS receiver. There are no accounts or analytics.
     </string>
 </resources>

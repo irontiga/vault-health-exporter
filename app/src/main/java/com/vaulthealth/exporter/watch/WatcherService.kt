@@ -41,6 +41,8 @@ class WatcherService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    private var polling: Job? = null
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -48,7 +50,10 @@ class WatcherService : Service() {
         createChannel()
         startForegroundCompat(getString(R.string.watcher_running))
 
-        scope.launch {
+        val previous = polling
+        previous?.cancel()
+        polling = scope.launch {
+            previous?.join()
             while (isActive) {
                 val prefs = container.prefs.snapshot()
                 val intervalSeconds = prefs.watcherSeconds
@@ -89,7 +94,7 @@ class WatcherService : Service() {
         DeltaRun.NoChanges -> "No new Health Connect changes"
         is DeltaRun.NeedsSnapshot -> "Snapshot needed"
         is DeltaRun.Failed -> "Export failed: ${run.reason}"
-        null -> getString(R.string.watcher_running)
+        null -> "Export failed. Check folder and permissions."
     }
 
     override fun onDestroy() {

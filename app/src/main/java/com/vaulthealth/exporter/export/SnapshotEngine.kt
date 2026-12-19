@@ -64,8 +64,10 @@ class SnapshotEngine(
         // previously written file is still present, so deleting a snapshot from the vault lets
         // it be regenerated.
         val contentId = "snap-${startDay}_$endDay"
+        val preferences = prefs.snapshot()
+        val validToken = !preferences.changeToken.isNullOrBlank() && preferences.tokenError == TokenErrorKind.NONE
         val previous = history.findByContent("snapshot", contentId)
-        if (previous != null && writer.exists(treeUri, VaultPaths.SNAPSHOTS, previous.fileName)) {
+        if (validToken && previous != null && writer.exists(treeUri, VaultPaths.SNAPSHOTS, previous.fileName)) {
             return ExportRunResult(
                 kind = "snapshot",
                 outcomes = listOf(WriteOutcome.Skipped("(duplicate)", "range already exported")),
@@ -75,7 +77,6 @@ class SnapshotEngine(
         }
 
         onProgress("Requesting a change token…")
-        val preferences = prefs.snapshot()
         val types = HealthPermissions.kClassesFor(preferences.selectedTypes)
         val includeRoutes = allowRoutes && preferences.routesEnabled
         // Taken BEFORE reading so no changes can slip between snapshot and first delta.
@@ -171,7 +172,11 @@ class SnapshotEngine(
             return ExportRunResult("snapshot", outcomes, total, messageFor(fileOutcome, fileName))
         }
 
-        outcomes += writer.writeChecksum(treeUri, VaultPaths.SNAPSHOTS, fileName, fileOutcome.sha256)
+        val sidecar = writer.writeChecksum(treeUri, VaultPaths.SNAPSHOTS, fileName, fileOutcome.sha256)
+        outcomes += sidecar
+        if (sidecar !is WriteOutcome.Written) {
+            return ExportRunResult("snapshot", outcomes, total, "Checksum write failed for $fileName. Retry the snapshot.")
+        }
         prefs.setChangeToken(tokenBefore)
         prefs.setTokenError(TokenErrorKind.NONE)
         prefs.recordSnapshot(exportedAt.toString(), fileName, total)
@@ -200,6 +205,7 @@ class SnapshotEngine(
                 verified = fileOutcome.verified,
                 createdAt = exportedAt.toString(),
                 status = "written",
+                typeCounts = recordCounts.toSummary(),
                 contentId = contentId,
             ),
         )

@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.VaultHealthExporter" parent="android:Theme.Material.Light.NoActionBar">
-        <item name="android:windowBackground">@android:color/white</item>
+        <item name="android:windowBackground">#F1F5F3</item>
+        <item name="android:statusBarColor">#0B3D2E</item>
+        <item name="android:navigationBarColor">#0B3D2E</item>
+        <item name="android:windowLightStatusBar">false</item>
     </style>
 </resources>

@@ -1,6 +1,8 @@
 package com.vaulthealth.exporter.ui
 
 import android.Manifest
+import com.vaulthealth.core.sync.Receiver
+import com.vaulthealth.core.sync.Transfer
 import android.app.Application
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -75,6 +77,9 @@ data class UiState(
     val lastUploadMessage: String? = null,
     val lastUploadOk: Boolean = false,
     val syncing: Boolean = false,
+    val transfers: List<Transfer> = emptyList(),
+    val lastSent: Transfer? = null,
+    val confirmed: Set<String> = emptySet(),
     val pendingRoutes: List<PendingRouteConsent> = emptyList(),
     val routeImportSessionId: String? = null,
     val history: List<ExportRecordEntity> = emptyList(),
@@ -110,7 +115,7 @@ class MainViewModel(
     private val activityRecognition = MutableStateFlow(false)
     private val vaultWritable = MutableStateFlow(false)
     private val routeImportSessionId = MutableStateFlow<String?>(null)
-    private val syncing = MutableStateFlow(false)
+    private val syncing = container.uploader.active
 
     private val flags = combine(activityRecognition, vaultWritable, routeImportSessionId) {
             activity, writable, routeSession ->
@@ -131,7 +136,6 @@ class MainViewModel(
 
     init {
         availability.value = container.gateway.availability()
-        refreshPermissions()
         // Restart the watcher if it was left on (it may have been killed by the system).
         viewModelScope.launch {
             if (container.prefs.snapshot().watcherSeconds > 0) {
@@ -197,7 +201,7 @@ class MainViewModel(
             }
             vaultWritable.value = withContext(Dispatchers.IO) { container.writer.canWrite(uri) }
             status.value = if (failures.isEmpty()) {
-                "Vault folders ready. Scheduled exports stay offline."
+                "Vault folders ready."
             } else {
                 "Could not create folders: ${failures.joinToString()}"
             }
@@ -296,12 +300,13 @@ class MainViewModel(
         viewModelScope.launch { applySelection(allTypeNames(), allTypeNames()) }
     }
 
-    fun setNoTypes() {
-        viewModelScope.launch { applySelection(emptySet(), allTypeNames()) }
-    }
-
     private suspend fun applySelection(next: Set<String>, all: Set<String>) {
+        if (next.isEmpty()) {
+            status.value = "Keep at least one record type selected"
+            return
+        }
         val normalized = if (next.size >= all.size) emptySet() else next
+        if (normalized == container.prefs.snapshot().selectedTypes) return
         container.prefs.setSelectedTypes(normalized)
         // A change token is scoped to the record types it was created for.
         container.prefs.setChangeToken(null)
@@ -316,14 +321,6 @@ class MainViewModel(
     private fun allTypeNames(): Set<String> =
         HealthPermissions.recordKClasses.map { it.first.wireName }.toSet()
 
-    fun saveSyncConfig(url: String, token: String) {
-        viewModelScope.launch {
-            container.prefs.setSyncUrl(url)
-            container.prefs.setSyncToken(token)
-            status.value = "Server sync settings saved"
-        }
-    }
-
     fun setSyncEnabled(enabled: Boolean) {
         viewModelScope.launch {
             container.prefs.setSyncEnabled(enabled)
@@ -333,32 +330,29 @@ class MainViewModel(
 
     fun saveSyncAndSync(url: String, token: String) {
         viewModelScope.launch {
-            container.prefs.setSyncUrl(url)
-            container.prefs.setSyncToken(token)
-            val result = runUpload()
-            status.value = result?.message ?: "Set server URL and token first"
+            val base = url.trim().trimEnd('/')
+            if (!Receiver.validBase(base) || !Receiver.validToken(token.trim())) {
+                status.value = "Use an HTTPS base address and a token without spaces"
+                return@launch
+            }
+            container.prefs.configureSync(base, token.trim())
+            status.value = runUpload(recheck = true)?.message ?: "Server sync is off"
         }
     }
 
     fun syncNow() {
         viewModelScope.launch {
-            val result = runUpload()
-            status.value = result?.message ?: "Server sync is off"
+            status.value = runUpload(recheck = true)?.message ?: "Server sync is off"
         }
     }
 
-    private suspend fun runUpload(): com.vaulthealth.exporter.sync.VaultUploader.Result? {
-        val prefs = container.prefs.snapshot()
-        if (!prefs.syncEnabled) return null
-        syncing.value = true
-        return try {
-            withContext(Dispatchers.IO) { container.uploader.syncPending() }
-        } finally {
-            syncing.value = false
-        }
+    private suspend fun runUpload(recheck: Boolean = false): com.vaulthealth.exporter.sync.VaultUploader.Result? {
+        if (!container.prefs.snapshot().syncEnabled) return null
+        return container.uploader.syncPending(recheck)
     }
 
-    fun setCadence(cadence: ScheduleCadence) {        viewModelScope.launch {
+    fun setCadence(cadence: ScheduleCadence) {
+        viewModelScope.launch {
             container.prefs.setCadence(cadence)
             WorkScheduler.apply(app, cadence)
             status.value = when (cadence) {
@@ -411,10 +405,11 @@ class MainViewModel(
                 return@launch
             }
             val uri = vaultUriOrReport() ?: run { exporting.set(false); return@launch }
+            status.value = "Checking Health Connect…"
             busy.value = true
             try {
                 val run = withContext(Dispatchers.IO) {
-                    container.deltaEngine.run(uri, ZoneId.systemDefault(), allowRoutes = false)
+                    container.deltaEngine.run(uri, ZoneId.systemDefault(), allowRoutes = false) { status.value = it }
                 }
                 status.value = when (run) {
                     is DeltaRun.Completed ->
@@ -424,7 +419,7 @@ class MainViewModel(
                     is DeltaRun.NeedsSnapshot -> run.prompt
                     is DeltaRun.Failed -> "Export failed: ${run.reason}"
                 }
-                if (run is DeltaRun.Completed) runUpload()
+                if (run is DeltaRun.Completed || run == DeltaRun.NoChanges) runUpload()
             } catch (t: Throwable) {
                 status.value = "Export failed: ${describeError(t)}"
             } finally {
@@ -500,7 +495,7 @@ class MainViewModel(
     ): UiState {
         val granted = HealthPermissions.slots.count { it.permission in mine.granted }
         val missing = HealthPermissions.slots
-            .filter { it.permission !in mine.granted }
+            .filter { it.permission !in mine.granted && (prefs.selectedTypes.isEmpty() || it.recordType.wireName in prefs.selectedTypes) }
             .map { it.recordType.wireName }
         val allTypes = HealthPermissions.recordKClasses.map { it.first.wireName }
         val latestSnapshot = history.firstOrNull { it.kind == "snapshot" && it.status == "written" }
@@ -551,8 +546,11 @@ class MainViewModel(
             syncing = mine.syncing,
             pendingRoutes = prefs.pendingRoutes,
             routeImportSessionId = mine.flags.routeImportSessionId,
-            history = history.take(10),
-            status = mine.status.ifBlank { prefs.lastMessage ?: "" },
+            history = history,
+            transfers = prefs.transfers,
+            lastSent = prefs.lastSent,
+            confirmed = prefs.uploadedFiles,
+            status = mine.status,
             busy = mine.busy,
         )
     }
@@ -569,7 +567,8 @@ class MainViewModel(
         }
     }
 
-    private fun checksumNote(outcomes: List<WriteOutcome>): String {        val written = outcomes.filterIsInstance<WriteOutcome.Written>()
+    private fun checksumNote(outcomes: List<WriteOutcome>): String {
+        val written = outcomes.filterIsInstance<WriteOutcome.Written>()
         if (written.isEmpty()) return ""
         val verified = written.count { it.verified }
         return " • checksums verified for $verified/${written.size} files"

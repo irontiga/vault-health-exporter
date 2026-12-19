@@ -137,12 +137,16 @@ class MainActivity : ComponentActivity() {
                     onSyncNow = { viewModel.syncNow() },
                     onToggleType = { viewModel.toggleType(it) },
                     onAllTypes = { viewModel.setAllTypes() },
-                    onNoTypes = { viewModel.setNoTypes() },
                     onVerify = { viewModel.verifyExports() },
                     onRefresh = { viewModel.refreshPermissions() },
                 )
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        viewModel.refreshPermissions()
     }
 
     private fun openHealthConnectSettings() {

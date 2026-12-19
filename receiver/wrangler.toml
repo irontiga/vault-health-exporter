@@ -1,0 +1,12 @@
+name = "vault-health-receiver"
+main = "worker.mjs"
+compatibility_date = "2025-06-01"
+workers_dev = true
+preview_urls = false
+
+[observability]
+enabled = false
+
+[[r2_buckets]]
+binding = "VAULT"
+bucket_name = "vault-health-private"

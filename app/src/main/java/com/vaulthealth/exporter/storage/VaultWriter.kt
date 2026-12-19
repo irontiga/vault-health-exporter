@@ -16,7 +16,6 @@ import com.vaulthealth.exporter.domain.WriteOutcome
  */
 private const val VERIFY_ATTEMPTS = 4
 private const val VERIFY_DELAY_MS = 750L
-private const val LOG_TAG = "VaultWriter"
 
 class VaultWriter(private val context: Context) {
 
@@ -169,7 +168,7 @@ class VaultWriter(private val context: Context) {
         if (expectedSha256.isNullOrBlank()) {
             return VerifyOutcome(fileName, false, "no checksum on record (actual $actual)")
         }
-        return if (actual.equals(expectedSha256, ignoreCase = true)) {
+        return if (Sha256.matchesFile(actual, expectedSha256, dirPath == com.vaulthealth.core.naming.VaultPaths.SNAPSHOTS)) {
             VerifyOutcome(fileName, true, "sha256 $actual")
         } else {
             VerifyOutcome(fileName, false, "expected $expectedSha256 but read $actual")
@@ -186,7 +185,7 @@ class VaultWriter(private val context: Context) {
                 md.update(buffer, 0, read)
             }
         } ?: return null
-        Sha256.hex(md.digest())
+        Sha256.digestHex(md.digest())
     }.getOrNull()
 
     // ---- streaming (large exports) ---------------------------------------
@@ -228,8 +227,7 @@ class VaultWriter(private val context: Context) {
         }
 
         fun finishWithManifest(buildManifest: (payloadSha256: String) -> String): WriteOutcome {
-            val payloadSha = Sha256.hex(payloadDigest.digest())
-            val payloadBytes = byteCount
+            val payloadSha = Sha256.digestHex(payloadDigest.digest())
 
             // Write the manifest on the SAME stream: reopening in append mode is provider
             // dependent and was a source of corrupt output.
@@ -238,7 +236,7 @@ class VaultWriter(private val context: Context) {
             output.write(manifestBytes)
             output.flush()
             output.close()
-            val fileSha = Sha256.hex(fileDigest.digest())
+            val fileSha = Sha256.digestHex(fileDigest.digest())
             byteCount += manifestBytes.size
 
             val renamed = runCatching { DocumentsContract.renameDocument(resolver, tempUri, finalName) }
@@ -249,13 +247,6 @@ class VaultWriter(private val context: Context) {
                 return WriteOutcome.Failed("Provider renamed $finalName to $actualName")
             }
             val readBackSha = hashOf(renamed)
-            val readBackBytes = sizeOf(renamed)
-            android.util.Log.i(
-                LOG_TAG,
-                "streamed $finalName payloadSha=$payloadSha payloadBytes=$payloadBytes " +
-                    "fileSha=$fileSha totalBytes=$byteCount " +
-                    "readBackSha=$readBackSha readBackBytes=$readBackBytes",
-            )
             return WriteOutcome.Written(
                 fileName = finalName,
                 sha256 = fileSha,
@@ -263,19 +254,6 @@ class VaultWriter(private val context: Context) {
                 verified = readBackSha == fileSha,
             )
         }
-
-        private fun sizeOf(uri: Uri): Long? = runCatching {
-            resolver.openInputStream(uri)?.use { input ->
-                var total = 0L
-                val buffer = ByteArray(1 shl 16)
-                while (true) {
-                    val read = input.read(buffer)
-                    if (read <= 0) break
-                    total += read
-                }
-                total
-            }
-        }.getOrNull()
 
         private fun hashOf(uri: Uri): String? = runCatching {
             val md = java.security.MessageDigest.getInstance("SHA-256")
@@ -287,7 +265,7 @@ class VaultWriter(private val context: Context) {
                     md.update(buffer, 0, read)
                 }
             } ?: return null
-            Sha256.hex(md.digest())
+            Sha256.digestHex(md.digest())
         }.getOrNull()
     }
 

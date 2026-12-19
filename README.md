@@ -1,11 +1,10 @@
 # Vault Health Exporter
 
-A small, self-owned Android app that exports **Health Connect** data into a folder you choose
-(and can optionally push those files directly to your own self-hosted server over HTTPS) —
-typically inside a Syncthing-synced Obsidian vault.
+Save **Health Connect** records, workout routes and daily summaries to a folder you choose. Keep the files on your phone, sync the folder with Syncthing, or send exports to an HTTPS receiver you control.
 
-Local-first: **no account, no cloud, no analytics, no ads.** Local export needs no network;
-optional Server sync sends files only to your own self-hosted HTTPS endpoint.
+[Download the latest APK](https://github.com/irontiga/vault-health-exporter/releases/latest/download/app-release.apk) · [Set up a receiver](receiver/README.md) · [Build from source](#build-from-source)
+
+Local export works offline. Server sync is optional and off by default. No app account, analytics or ads.
 
 ```
 Health Connect ──► Vault Health Exporter ──► <your folder>/snapshots/*.ndjson
@@ -19,6 +18,15 @@ Health Connect ──► Vault Health Exporter ──► <your folder>/snapshots
 
 ---
 
+## What's new in 0.2.0
+
+- **Overview** shows the last local export, counts by record type, the latest upload, and the most recent scan. A scan can find no new files. It never changes the last upload time.
+- **Activity → Local files** shows up to 100 recent exports. Tap for changes, deletions, summaries, full path, verification and SHA-256. Type breakdowns start with exports made in 0.2.0. Counts describe records, not measurements such as steps taken.
+- **Activity → Transfers** keeps the last 50 receiver events. Uploaded means a successful PUT followed by a matching GET. Matched means the receiver already had those bytes. Confirmed can also refer to older saved receipts. Unconfirmed is not proof a file is missing.
+- **Settings** groups permissions, snapshot ranges, automation, data types, GPS and receiver controls. Changing the receiver or its token resets its transfer history and rechecks the folder.
+
+**Setting up a webhook?** Start with the [agent setup guide](receiver/README.md), [Cloudflare Worker](receiver/worker.mjs) and [synthetic smoke test](receiver/smoke.mjs). Other HTTPS servers can implement the same [file protocol](receiver/README.md#wire-contract-for-any-https-server).
+
 ## Features
 
 - **Onboarding** — pick the destination folder once via Storage Access Framework; the grant is
@@ -27,18 +35,16 @@ Health Connect ──► Vault Health Exporter ──► <your folder>/snapshots
   manifest) plus a `sha256sum`-compatible `.sha256`, over `30d` / `90d` / `365d` / **All time** /
   a custom range.
 - **Incremental deltas** — driven by Health Connect **change tokens**, with upsert records and
-  deletion tombstones. Tokens are advanced only after a file is durably written, so a crash can
-  never skip data.
+  deletion tombstones. When there are new records, the app writes the file and checksum before advancing the change token.
 - **Daily summaries** — deterministic Markdown, no LLM, no raw data embedded. Empty days produce
   no note.
 - **Scheduled export** — daily or weekly via WorkManager, with catch-up after reboots.
 - **Watcher** — optional foreground service that polls for changes every 1/5/15 minutes for
   near-immediate export. Health Connect has no push API (and WorkManager's floor is 15 minutes),
   so a short poll is the only way to get close to real time; it is off by default.
-- **All record types** — every Health Connect record type (41 today) is exported. Types without a
-  hand-written mapping go through a generic reflective mapper, so newly added types still export.
-- **GPS routes** — opt-in; the foreground watcher collects routes for new exercise sessions once route access is granted, and the first snapshot/import prompts for route consent. WorkManager background runs remain route-free; see [Exercise routes](#exercise-routes-gps).
-- **Optional server sync** — push NDJSON snapshot/delta files directly to a self-hosted HTTPS endpoint (token auth, checksum verified, resumable on next sync) while keeping local files for Syncthing backup.
+- **Record types** — choose from 41 supported types. Only data made available by Health Connect can be exported.
+- **GPS routes** — once granted access, the foreground watcher can collect routes for new exercise sessions. You can also grant access and export routes from Settings. Scheduled jobs omit GPS points. See [Exercise routes](#exercise-routes-gps).
+- **Optional server sync** — push NDJSON snapshot/delta files directly to a self-hosted HTTPS endpoint (token auth, checksum verified, retry on next sync) while keeping local files for Syncthing backup.
 
 ---
 
@@ -46,15 +52,14 @@ Health Connect ──► Vault Health Exporter ──► <your folder>/snapshots
 
 - Local export works with no network access. Optional **Server sync** uses the `INTERNET`
   permission and only talks to the user-configured self-hosted URL (with a token); there are
-  no accounts, cloud, analytics or ads. `ACCESS_NETWORK_STATE` is stripped.
-- Backups are disabled (`allowBackup=false`). Only configuration, export history and change
-  tokens are stored, privately, on-device.
+  no built-in accounts, analytics or ads. Your receiver may use cloud storage. `ACCESS_NETWORK_STATE` is stripped.
+- Backups are disabled (`allowBackup=false`). The app keeps configuration (including the upload token), export and transfer history, pending route information and change tokens in private app storage. Protect your export folder and server separately.
 
 ---
 
 ## Install
 
-Download `app-release.apk` from the [latest release](../../releases/latest), copy it to your
+Download `app-release.apk` from the [latest release](https://github.com/irontiga/vault-health-exporter/releases/latest), copy it to your
 phone, allow "install unknown apps" for the app you open it with, and install.
 
 Or over ADB:
@@ -65,20 +70,10 @@ adb install -r app-release.apk
 
 ### First run
 
-1. **Change** → choose your destination folder (e.g. a folder inside your synced vault).
-   The app creates `snapshots/`, `deltas/` and `Summaries/` inside it.
-2. **Grant** → allow the Health Connect data types you want, then a separate grant for
-   **History** (data older than 30 days) and **Background** (scheduled export).
-3. Tap **30d** / **90d** / **365d** / **All time** (or enter a custom range) for the historical
-   snapshot.
-4. Tap **Export now** for a manual delta, and pick **Daily**/**Weekly** for scheduled export.
-5. Optional direct sync: in **Server sync** turn it **On**, enter your self-hosted receiver URL
-   and upload token, then **Save & sync now**. Each snapshot/delta/route export uploads
-   automatically afterwards; local files are still written for Syncthing/backup. Stray conflict
-   copies without a `.sha256` sidecar are ignored, and the receiver skips files whose SHA-256
-   already matches. The receiver protocol is `GET/PUT /api/v1/file/<snapshots|deltas>/<name>`
-   with `X-Vault-Token` and `X-Sha256` headers (an Android-compatible receiver is included in
-   `johans-setup/fitness/health-connect-gate/vault_health_import.py`).
+1. In **Overview**, choose a private folder, then grant the Health Connect access you want. Under **Settings** grant history for older data and background reads for scheduled exports. Choose record types and GPS preferences before exporting.
+2. Create your first 30-day snapshot from **Overview** or select a range in **Settings → Full snapshot**. The app creates `snapshots/`, `deltas/` and `Summaries/` in the chosen folder.
+3. Use **Check for changes** or configure the watcher or a daily/weekly schedule in **Settings → Automation**.
+4. Optional: [set up a receiver](receiver/README.md). Enter its HTTPS base URL and token in **Settings → Server sync** and use **Save & sync now**. This includes **all eligible files already in the chosen folder**, even prior GPS and other health exports. Local files remain in place. Use **Recheck all files** to check the receiver again, including previously confirmed files.
 
 ---
 
@@ -95,7 +90,8 @@ NDJSON: a header line, one native record per line, then a manifest.
 ```
 
 - `manifest.checksum` covers the **payload** (header + records, excluding the manifest line).
-- The sibling `.ndjson.sha256` covers the **whole file**: `<hex>  <filename>`.
+- The sibling `.ndjson.sha256` covers the **whole file** including the final newline, in the format `<hex>  <filename>`.
+- **Upgrade note** — older streamed snapshots used SHA-256 twice for the manifest and sidecar (the second pass hashed the raw digest bytes). Version 0.2.0 writes standard single-pass hashes. It recognizes legacy snapshot sidecars without modifying old files. The receiver always uses the standard whole-file digest.
 
 ### `deltas/health-connect-delta-2026-09-15T020000Z.ndjson`
 
@@ -134,7 +130,7 @@ Sleep is attributed to the day you woke up.
 
 ## Permissions
 
-Requested on demand from the app (`Data types X/41` → **Grant**), plus two special grants
+Requested on demand from the app (**Settings → Health Connect → Grant**), plus two special grants
 (`Read health data history`, `Read health data in background`) and `ACTIVITY_RECOGNITION`
 for steps/distance.
 
@@ -161,9 +157,8 @@ Where the data comes from matters:
 
 ## Reliability
 
-- Immutable exports: temp-write → verify read-back → rename. **Never overwritten.**
-- **No duplicates:** every export carries a content hash; re-running Import/Export with unchanged
-  data writes nothing.
+- Immutable exports use temporary files and unique final names. Snapshot verification reads back the renamed file.
+- A snapshot of an already exported date range is normally skipped while the file and a valid change token remain. A missing or invalid token allows a fresh snapshot of the same dates.
 - Expired/invalid change tokens surface a clear "run a fresh snapshot" prompt — never guessed.
 - WorkManager periodic work plus a boot/app-open catch-up job covers missed runs and reboots.
 
@@ -199,10 +194,11 @@ Without it, `assembleRelease` produces an unsigned APK and only `assembleDebug` 
 ```
 health-exporter/
 ├── core/   pure Kotlin/JVM — models, NDJSON codec, checksums, dedup, token policy, summaries
+├── receiver/   Cloudflare Worker, deployment guide and protocol test
 └── app/    Android — Health Connect, SAF writer, Room, DataStore, WorkManager, Compose UI
 ```
 
-All deterministic logic lives in `:core` so it is unit-tested on the JVM.
+Run `:core:test` for the JVM suite and follow [the receiver guide](receiver/README.md) for the HTTP tests.
 
 ---
 
@@ -212,8 +208,7 @@ All deterministic logic lives in `:core` so it is unit-tested on the JVM.
 - `READ_EXERCISE_ROUTES` (bulk route access) is newer than connect-client 1.1.0, so the app
   cannot request it through the library's permission contract; route import still works when
   Health Connect already shares routes.
-- No cloud sync, accounts or hosted dashboard; the optional server receiver is a separate
-  self-hosted component.
+- There is no managed cloud account or hosted dashboard. You control the optional receiver and its retention policy.
 
 ---
 

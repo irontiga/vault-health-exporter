@@ -123,7 +123,9 @@ class DeltaEngine(
                     )
                 }
 
-                writer.writeChecksum(treeUri, VaultPaths.DELTAS, fileName, built.fileSha256)
+                if (writer.writeChecksum(treeUri, VaultPaths.DELTAS, fileName, built.fileSha256) !is WriteOutcome.Written) {
+                    return DeltaRun.Failed("Checksum write failed for $fileName. Retry the export.")
+                }
                 // Only now is it safe to advance the token.
                 prefs.setChangeToken(outcome.nextToken)
                 prefs.setTokenError(TokenErrorKind.NONE)
@@ -152,6 +154,7 @@ class DeltaEngine(
                         verified = fileOutcome.verified,
                         createdAt = exportedAt.toString(),
                         status = "written",
+                        typeCounts = built.manifest.recordCounts.toSummary(),
                         contentId = contentId,
                     ),
                 )
@@ -198,7 +201,9 @@ class DeltaEngine(
         if (fileOutcome !is WriteOutcome.Written) {
             return DeltaRun.Failed("Could not write route patch $fileName")
         }
-        writer.writeChecksum(treeUri, VaultPaths.DELTAS, fileName, built.fileSha256)
+        if (writer.writeChecksum(treeUri, VaultPaths.DELTAS, fileName, built.fileSha256) !is WriteOutcome.Written) {
+            return DeltaRun.Failed("Checksum write failed for $fileName. Retry the route export.")
+        }
         prefs.recordRoute(exportedAt.toString(), records.size)
         history.insert(
             ExportRecordEntity(
@@ -213,6 +218,7 @@ class DeltaEngine(
                 verified = fileOutcome.verified,
                 createdAt = exportedAt.toString(),
                 status = "written",
+                typeCounts = built.manifest.recordCounts.toSummary(),
                 contentId = contentId,
             ),
         )
@@ -244,3 +250,7 @@ class DeltaEngine(
         return baseName
     }
 }
+
+// Store the manifest breakdown, never record values, source packages or coordinates.
+internal fun Map<String, Int>.toSummary(): String = entries.sortedByDescending { it.value }
+    .joinToString(" · ") { "${it.key.replace(Regex("([a-z])([A-Z])"), "$1 $2")} × ${it.value}" }

@@ -6,6 +6,20 @@ import org.junit.jupiter.api.Test
 
 class Sha256Test {
     @Test
+    fun `streamed payloads match whole file checksums and old snapshot sidecars still verify`() {
+        val hash = java.security.MessageDigest.getInstance("SHA-256")
+        hash.update("a".toByteArray())
+        val digest = hash.digest("bc".toByteArray())
+        val actual = Sha256.digestHex(digest)
+        assertEquals(Sha256.hex("abc"), actual)
+        assertEquals(true, Sha256.matchesFile(actual, actual, false))
+        assertEquals(true, Sha256.matchesFile(actual, Sha256.hex(digest), true))
+        assertEquals(false, Sha256.matchesFile(actual, Sha256.hex(digest), false))
+        assertEquals(false, Sha256.matchesFile(actual, Sha256.hex("changed"), true))
+        assertEquals(false, Sha256.matchesFile(actual, null, true))
+    }
+
+    @Test
     fun `matches known vectors`() {
         assertEquals(
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",

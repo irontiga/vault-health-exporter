@@ -1,6 +1,9 @@
 package com.vaulthealth.exporter.storage
 
 import android.content.Context
+import com.vaulthealth.core.sync.Transfer
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.decodeFromString
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
@@ -45,6 +48,8 @@ data class VaultPrefsState(
     val syncEnabled: Boolean,
     val syncUrl: String?,
     val syncToken: String?,
+    val transfers: List<Transfer>,
+    val lastSent: Transfer?,
     val uploadedFiles: Set<String>,
     val lastUploadAt: String?,
     val lastUploadMessage: String?,
@@ -81,6 +86,8 @@ class VaultPrefs(private val context: Context) {
         val SYNC_ENABLED = booleanPreferencesKey("server_sync_enabled")
         val SYNC_URL = stringPreferencesKey("server_sync_url")
         val SYNC_TOKEN = stringPreferencesKey("server_sync_token")
+        val TRANSFERS = stringPreferencesKey("transfer_history")
+        val LAST_SENT = stringPreferencesKey("last_sent")
         val UPLOADED_FILES = stringSetPreferencesKey("uploaded_files")
         val LAST_UPLOAD_AT = stringPreferencesKey("last_upload_at")
         val LAST_UPLOAD_MESSAGE = stringPreferencesKey("last_upload_message")
@@ -114,6 +121,8 @@ class VaultPrefs(private val context: Context) {
             syncEnabled = prefs[Keys.SYNC_ENABLED] ?: false,
             syncUrl = prefs[Keys.SYNC_URL],
             syncToken = prefs[Keys.SYNC_TOKEN],
+            transfers = prefs[Keys.TRANSFERS]?.let { decodeTransfers(it) }.orEmpty(),
+            lastSent = prefs[Keys.LAST_SENT]?.let { decodeTransfers(it).firstOrNull() },
             uploadedFiles = prefs[Keys.UPLOADED_FILES] ?: emptySet(),
             lastUploadAt = prefs[Keys.LAST_UPLOAD_AT],
             lastUploadMessage = prefs[Keys.LAST_UPLOAD_MESSAGE],
@@ -174,24 +183,45 @@ class VaultPrefs(private val context: Context) {
     suspend fun setSyncEnabled(enabled: Boolean) =
         context.dataStore.edit { it[Keys.SYNC_ENABLED] = enabled }
 
-    suspend fun setSyncUrl(url: String?) = context.dataStore.edit { prefs ->
-        if (url.isNullOrBlank()) prefs.remove(Keys.SYNC_URL) else prefs[Keys.SYNC_URL] = url.trim()
+    // Save credentials and reset the receipt cache in the same DataStore transaction.
+    suspend fun configureSync(url: String, token: String) = context.dataStore.edit { prefs ->
+        if (prefs[Keys.SYNC_URL]?.trimEnd('/') != url || prefs[Keys.SYNC_TOKEN] != token) {
+            prefs.remove(Keys.UPLOADED_FILES)
+            prefs.remove(Keys.TRANSFERS)
+            prefs.remove(Keys.LAST_SENT)
+            prefs.remove(Keys.LAST_UPLOAD_AT)
+            prefs.remove(Keys.LAST_UPLOAD_MESSAGE)
+            prefs.remove(Keys.LAST_UPLOAD_OK)
+        }
+        prefs[Keys.SYNC_URL] = url
+        prefs[Keys.SYNC_TOKEN] = token
+        prefs[Keys.SYNC_ENABLED] = true
     }
 
-    suspend fun setSyncToken(token: String?) = context.dataStore.edit { prefs ->
-        if (token.isNullOrBlank()) prefs.remove(Keys.SYNC_TOKEN) else prefs[Keys.SYNC_TOKEN] = token.trim()
+    private fun decodeTransfers(raw: String): List<Transfer> =
+        runCatching { VheJson.codec.decodeFromString<List<Transfer>>(raw) }.getOrDefault(emptyList())
+
+    private fun Preferences.sameServer(state: VaultPrefsState) =
+        this[Keys.SYNC_URL] == state.syncUrl && this[Keys.SYNC_TOKEN] == state.syncToken
+
+    suspend fun recordTransfer(state: VaultPrefsState, event: Transfer) = context.dataStore.edit { prefs ->
+        if (!prefs.sameServer(state)) return@edit
+        val keys = prefs[Keys.UPLOADED_FILES].orEmpty()
+        prefs[Keys.UPLOADED_FILES] = if (event.error == null) keys + event.key else keys - event.key
+        val recent = prefs[Keys.TRANSFERS]?.let { decodeTransfers(it) }.orEmpty()
+        prefs[Keys.TRANSFERS] = VheJson.codec.encodeToString(listOf(event) + recent.take(49))
+        if (event.outcome == "Uploaded") {
+            prefs[Keys.LAST_SENT] = VheJson.codec.encodeToString(listOf(event))
+        }
     }
 
-    suspend fun markUploaded(key: String) = context.dataStore.edit { prefs ->
-        val current = prefs[Keys.UPLOADED_FILES] ?: emptySet()
-        prefs[Keys.UPLOADED_FILES] = current + key
-    }
-
-    suspend fun setLastUploadResult(at: String, message: String, ok: Boolean) = context.dataStore.edit {
-        it[Keys.LAST_UPLOAD_AT] = at
-        it[Keys.LAST_UPLOAD_MESSAGE] = message
-        it[Keys.LAST_UPLOAD_OK] = ok
-    }
+    suspend fun setLastUploadResult(state: VaultPrefsState, at: String, message: String, ok: Boolean) =
+        context.dataStore.edit {
+            if (!it.sameServer(state)) return@edit
+            it[Keys.LAST_UPLOAD_AT] = at
+            it[Keys.LAST_UPLOAD_MESSAGE] = message
+            it[Keys.LAST_UPLOAD_OK] = ok
+        }
 
     suspend fun setLastMessage(message: String) =
         context.dataStore.edit { it[Keys.LAST_MESSAGE] = message }

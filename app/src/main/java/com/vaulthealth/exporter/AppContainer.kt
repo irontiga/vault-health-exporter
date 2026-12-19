@@ -22,5 +22,5 @@ class AppContainer(context: Context) {
     val summaries = SummaryEngine(gateway, writer, prefs)
     val snapshotEngine = SnapshotEngine(gateway, prefs, writer, history, summaries)
     val deltaEngine = DeltaEngine(gateway, prefs, writer, history, summaries)
-    val uploader = VaultUploader(appContext, prefs, writer)
+    val uploader = VaultUploader(prefs, writer)
 }

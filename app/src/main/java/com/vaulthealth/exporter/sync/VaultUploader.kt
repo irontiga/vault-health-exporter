@@ -1,126 +1,145 @@
 package com.vaulthealth.exporter.sync
 
-import android.content.Context
 import android.net.Uri
+import com.vaulthealth.core.checksum.Sha256
 import com.vaulthealth.core.naming.VaultPaths
+import com.vaulthealth.core.sync.Receiver
+import com.vaulthealth.core.sync.Transfer
 import com.vaulthealth.exporter.storage.VaultPrefs
 import com.vaulthealth.exporter.storage.VaultWriter
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.time.Instant
 
-/**
- * Optional direct upload of immutable NDJSON snapshot/delta files to a self-hosted
- * health-vault server over HTTPS. Local files remain on disk for Syncthing backup.
- */
-class VaultUploader(
-    private val context: Context,
-    private val prefs: VaultPrefs,
-    private val writer: VaultWriter,
-) {
-    data class Result(
-        val ok: Boolean,
-        val uploaded: Int,
-        val skipped: Int,
-        val failed: Int,
-        val message: String,
-    )
+/** One queue shared by WorkManager, the watcher and foreground actions. */
+class VaultUploader(private val prefs: VaultPrefs, private val writer: VaultWriter) {
+    data class Result(val ok: Boolean, val uploaded: Int, val skipped: Int, val failed: Int, val message: String)
 
-    suspend fun syncPending(): Result = withContext(Dispatchers.IO) {
+    private val lock = Mutex()
+    val active = MutableStateFlow(false)
+
+    suspend fun syncPending(recheck: Boolean = false): Result = withContext(Dispatchers.IO) {
+        lock.withLock {
+            active.value = true
+            try {
+                sync(recheck)
+            } finally {
+                active.value = false
+            }
+        }
+    }
+
+    private suspend fun sync(recheck: Boolean): Result {
         val state = prefs.snapshot()
-        val base = state.syncUrl?.trim()?.trimEnd('/').orEmpty()
-        val token = state.syncToken?.trim().orEmpty()
-        if (!state.syncEnabled) {
-            return@withContext Result(true, 0, 0, 0, "Server sync is off")
-        }
-        if (base.isBlank() || token.isBlank()) {
-            return@withContext finish(false, 0, 0, 0, "Set server URL and token first")
-        }
-        val treeUri = state.treeUri?.let { Uri.parse(it) }
-        if (treeUri == null || !writer.canWrite(treeUri)) {
-            return@withContext finish(false, 0, 0, 0, "Vault folder is not writable")
-        }
-
-        var uploaded = 0
-        var skipped = 0
+        val base = state.syncUrl.orEmpty().trimEnd('/')
+        val token = state.syncToken.orEmpty()
+        var sent = 0
+        var cached = 0
+        var matched = 0
         var failed = 0
         var ignored = 0
         var lastError: String? = null
-        var alreadyUploaded = state.uploadedFiles.toMutableSet()
+        suspend fun finish(message: String, ok: Boolean = false): Result {
+            prefs.setLastUploadResult(state, Instant.now().toString(), message, ok)
+            return Result(ok, sent, cached + matched, failed, message)
+        }
+
+        if (!state.syncEnabled) return Result(true, 0, 0, 0, "Server sync is off")
+        if (!Receiver.validBase(base) || !Receiver.validToken(token)) {
+            return finish("Enter a valid HTTPS address and upload token")
+        }
+        val tree = state.treeUri?.let(Uri::parse)
+        if (tree == null || !writer.canWrite(tree)) return finish("Choose a writable vault folder")
 
         try {
-            val kinds = listOf(VaultPaths.SNAPSHOTS, VaultPaths.DELTAS)
-            outer@ for (kind in kinds) {
-                val names = writer.list(treeUri, kind).filter { it.endsWith(".ndjson") }.sorted()
-                for (name in names) {
-                    // Exports are immutable and always come with a sidecar; stray conflict copies
-                    // (e.g. "file (1).ndjson") have none and are ignored.
-                    val sidecar = writer.readText(treeUri, kind, "$name.sha256")
+            outer@ for (dir in listOf(VaultPaths.SNAPSHOTS, VaultPaths.DELTAS)) {
+                val names = writer.list(tree, dir).toSet()
+                for (name in names.filter { it.endsWith(".ndjson") }.sorted()) {
+                    currentCoroutineContext().ensureActive()
+                    val current = prefs.snapshot()
+                    if (!current.syncEnabled || current.syncUrl != state.syncUrl ||
+                        current.syncToken != state.syncToken || current.treeUri != state.treeUri
+                    ) return Result(false, sent, cached + matched, failed, "Sync settings changed")
+
+                    // Only immutable exports with a checksum sidecar are eligible.
+                    val sidecar = if ("$name.sha256" in names) writer.readText(tree, dir, "$name.sha256") else null
                     if (sidecar.isNullOrBlank()) {
                         ignored++
                         continue
                     }
-                    // The on-disk bytes are the source of truth. Very old snapshots carried a
-                    // stale sidecar digest, so hash the actual file and send that to the server.
-                    val info = hashLocal(treeUri, kind, name)
+                    val checksum = Sha256.parseChecksumLine(sidecar)
+                    // Avoid re-reading huge immutable files on every watcher tick.
+                    if (!recheck && checksum?.fileName == name && "$dir/$name:${checksum.hash}" in state.uploadedFiles) {
+                        cached++
+                        continue
+                    }
+                    val info = hashLocal(tree, dir, name)
                     if (info == null) {
                         failed++
-                        lastError = "Could not read $name"
+                        lastError = "Cannot read $name"
                         continue
                     }
-                    val key = "$kind/$name:${info.sha}"
-                    if (key in alreadyUploaded) {
-                        skipped++
+                    val key = "$dir/$name:${info.sha}"
+                    if (checksum?.fileName != name || !Sha256.matchesFile(info.sha, checksum.hash, dir == VaultPaths.SNAPSHOTS)) {
+                        failed++
+                        lastError = "Local checksum mismatch · $name"
+                        prefs.recordTransfer(state, Transfer(key, Instant.now().toString(), info.bytes, "Failed", lastError))
                         continue
                     }
-                    val remote = checkRemote(base, token, kind, name, info.sha)
-                    when {
-                        remote == RemoteState.MATCH -> {
-                            prefs.markUploaded(key)
-                            alreadyUploaded.add(key)
-                            skipped++
-                        }
-                        remote == RemoteState.ERROR -> {
-                            failed++
-                            lastError = "Server unreachable"
-                            break@outer
-                        }
-                        remote == RemoteState.DIFFERENT -> {
-                            failed++
-                            lastError = "Server has different $kind/$name"
-                            continue
-                        }
-                        else -> {
-                            val error = uploadFile(base, token, treeUri, kind, name, info)
-                            if (error == null) {
-                                prefs.markUploaded(key)
-                                alreadyUploaded.add(key)
-                                uploaded++
-                            } else {
-                                failed++
-                                lastError = error
-                                if (error == "Server unreachable") break@outer
-                            }
-                        }
+                    if (!recheck && key in state.uploadedFiles) {
+                        cached++
+                        continue
                     }
+                    val url = URL("$base/api/v1/file/$dir/${encode(name)}")
+                    val outcome = try {
+                        if (exists(url, token, info.sha)) {
+                            "Matched"
+                        } else {
+                            upload(url, token, tree, dir, name, info)
+                            // A proxy or login page can also return 2xx. Require positive confirmation.
+                            if (!exists(url, token, info.sha)) throw Rejected("File missing after upload")
+                            "Uploaded"
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        failed++
+                        val reason = (e as? Rejected)?.message ?: "Connection failed. Check network and TLS"
+                        lastError = "$reason · $name"
+                        prefs.recordTransfer(state, Transfer(key, Instant.now().toString(), info.bytes, "Failed", reason))
+                        if (e is Rejected && e.fileOnly) continue else break@outer
+                    }
+                    if (outcome == "Uploaded") sent++ else matched++
+                    prefs.recordTransfer(state, Transfer(key, Instant.now().toString(), info.bytes, outcome))
                 }
             }
-            val message = when {
-                failed > 0 -> "Upload failed: ${lastError ?: "$failed file(s)"}"
-                uploaded > 0 -> "Uploaded $uploaded file(s) to server" + if (skipped > 0) " · $skipped already synced" else ""
-                skipped > 0 -> "Server is up to date ($skipped file(s) already synced)"
-                else -> "Nothing to upload yet"
-            } + if (ignored > 0) " · ignored $ignored stray " + (if (ignored == 1) "copy" else "copies") else ""
-            finish(failed == 0, uploaded, skipped, failed, message)
-        } catch (t: Throwable) {
-            finish(false, uploaded, skipped, failed + 1, "Upload failed: ${t.message ?: t::class.java.simpleName}")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            failed++
+            lastError = "Could not scan the vault or save sync progress"
         }
+        val message = listOfNotNull(
+            lastError,
+            "$sent uploaded".takeIf { sent > 0 },
+            "$matched matched".takeIf { matched > 0 },
+            "$cached previously confirmed".takeIf { cached > 0 },
+            "$failed failed".takeIf { failed > 0 },
+            "$ignored without checksums".takeIf { ignored > 0 },
+        ).joinToString(" · ").ifBlank { "No export files found" }
+        return finish(message, failed == 0)
     }
 
-    private enum class RemoteState { ABSENT, MATCH, DIFFERENT, ERROR }
+    private class Rejected(message: String, val fileOnly: Boolean = false) : Exception(message)
 
     private data class LocalFileInfo(val sha: String, val bytes: Long)
 
@@ -138,91 +157,69 @@ class VaultUploader(
                     total += read
                 }
             }
-            val hex = md.digest().joinToString("") { "%02x".format(it) }
+            val hex = Sha256.digestHex(md.digest())
             LocalFileInfo(hex, total)
         }.getOrNull()
     }
 
-    private fun checkRemote(base: String, token: String, kind: String, name: String, sha: String): RemoteState {
-        return try {
-            val url = URL("$base/api/v1/file/$kind/${encode(name)}")
-            val conn = url.openConnection() as HttpURLConnection
-            conn.requestMethod = "GET"
-            conn.connectTimeout = 8_000
-            conn.readTimeout = 30_000
-            conn.useCaches = false
-            conn.setRequestProperty("X-Vault-Token", token)
-            conn.setRequestProperty("X-Sha256", sha)
-            val code = conn.responseCode
-            val body = (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader()?.use { it.readText() }.orEmpty()
-            conn.disconnect()
-            when (code) {
-                200 -> if (body.contains("\"match\":true")) RemoteState.MATCH else RemoteState.DIFFERENT
-                404 -> RemoteState.ABSENT
-                409 -> RemoteState.DIFFERENT
-                401, 403, 503 -> throw IllegalStateException(extractError(body, "HTTP $code"))
-                else -> throw IllegalStateException(extractError(body, "HTTP $code"))
-            }
-        } catch (e: IllegalStateException) {
-            throw e
-        } catch (t: Throwable) {
-            RemoteState.ERROR
-        }
+    private fun connection(url: URL, token: String, sha: String) = (url.openConnection() as HttpURLConnection).apply {
+        instanceFollowRedirects = false
+        useCaches = false
+        connectTimeout = 10_000
+        readTimeout = 30_000
+        setRequestProperty("X-Vault-Token", token)
+        setRequestProperty("X-Sha256", sha)
     }
 
-    private fun uploadFile(base: String, token: String, treeUri: Uri, kind: String, name: String, info: LocalFileInfo): String? {
-        return try {
-            if (info.bytes > Int.MAX_VALUE) return "$name is too large"
-            val url = URL("$base/api/v1/file/$kind/${encode(name)}")
-            val conn = url.openConnection() as HttpURLConnection
-            conn.requestMethod = "PUT"
-            conn.doOutput = true
-            conn.useCaches = false
-            conn.connectTimeout = 10_000
-            conn.readTimeout = 300_000
-            // Fixed-length streaming avoids loading a 100 MB+ snapshot into memory.
-            conn.setFixedLengthStreamingMode(info.bytes.toInt())
-            conn.setRequestProperty("X-Vault-Token", token)
-            conn.setRequestProperty("X-Sha256", info.sha)
-            conn.setRequestProperty("Content-Type", "application/octet-stream")
-            val input = writer.openInputStream(treeUri, kind, name) ?: return "Could not open $name"
-            try {
-                input.use { inp ->
-                    conn.outputStream.use { out ->
-                        val buffer = ByteArray(64 * 1024)
-                        var sent = 0L
-                        while (true) {
-                            val read = inp.read(buffer)
-                            if (read <= 0) break
-                            out.write(buffer, 0, read)
-                            sent += read
+    private fun reject(code: Int): Nothing =
+        throw Rejected(Receiver.error(code), fileOnly = code in setOf(409, 413, 422))
+
+    private fun exists(url: URL, token: String, sha: String): Boolean {
+        val conn = connection(url, token, sha)
+        try {
+            return when (val code = conn.responseCode) {
+                200 -> {
+                    val body = conn.inputStream.bufferedReader().use { reader ->
+                        val chars = CharArray(8193)
+                        var used = 0
+                        while (used < chars.size) {
+                            val read = reader.read(chars, used, chars.size - used)
+                            if (read < 0) break
+                            used += read
                         }
-                        out.flush()
-                        if (sent != info.bytes) throw IllegalStateException("File changed while uploading $name")
+                        if (used == chars.size) throw Rejected("Receiver response too large")
+                        String(chars, 0, used)
+                    }
+                    when (Receiver.matches(body)) {
+                        true -> true
+                        false -> reject(409)
+                        null -> throw Rejected("Expected a JSON match response")
                     }
                 }
-            } catch (t: Throwable) {
-                conn.disconnect()
-                return t.message ?: "Upload failed for $name"
+                404 -> false
+                else -> reject(code)
             }
-            val code = conn.responseCode
-            val body = (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader()?.use { it.readText() }.orEmpty()
+        } finally {
             conn.disconnect()
-            if (code in 200..299) null else extractError(body, "HTTP $code")
-        } catch (t: Throwable) {
-            "Server unreachable"
         }
     }
 
-    private fun encode(value: String): String = URLEncoder.encode(value, "UTF-8").replace("+", "%20")
-
-    private fun extractError(body: String, fallback: String): String {
-        val m = Regex("\"error\"\\s*:\\s*\"([^\"]+)\"").find(body)
-        return m?.groupValues?.get(1)?.take(160) ?: fallback
+    private fun upload(url: URL, token: String, tree: Uri, dir: String, name: String, info: LocalFileInfo) {
+        val conn = connection(url, token, info.sha)
+        try {
+            conn.requestMethod = "PUT"
+            conn.doOutput = true
+            conn.readTimeout = 300_000
+            conn.setFixedLengthStreamingMode(info.bytes)
+            conn.setRequestProperty("Content-Type", "application/octet-stream")
+            val input = writer.openInputStream(tree, dir, name) ?: throw Rejected("File unavailable", true)
+            input.use { source -> conn.outputStream.use { source.copyTo(it, 64 * 1024) } }
+            val code = conn.responseCode
+            if (code !in 200..299) reject(code)
+        } finally {
+            conn.disconnect()
+        }
     }
 
-    private suspend fun finish(ok: Boolean, uploaded: Int, skipped: Int, failed: Int, message: String): Result {
-        runCatching { prefs.setLastUploadResult(Instant.now().toString(), message, ok) }
-        return Result(ok, uploaded, skipped, failed, message)
-    }
+    private fun encode(value: String) = URLEncoder.encode(value, "UTF-8").replace("+", "%20")
 }
